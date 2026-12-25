@@ -266,6 +266,12 @@ impl Theme {
         v.hyperlink_color = self.accent.into();
 
         let cr = egui::CornerRadius::same(self.button_rounding as u8);
+        // Barras, rieles y casillas. En oscuro el color del botón se confunde
+        // con el panel, así que se acerca al del texto sin llegar a blanco.
+        let solid = |c: Col, t: f32| {
+            let t = if self.dark { t } else { 0.0 };
+            Color32::from(c).lerp_to_gamma(self.text.into(), t)
+        };
 
         // Los cinco estados que egui expone. No hay estilos por tipo de widget:
         // todo botón, casilla y deslizador comparte estos cinco.
@@ -275,19 +281,19 @@ impl Theme {
         v.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0, Color32::from(self.text_dim));
         v.widgets.noninteractive.corner_radius = cr;
 
-        v.widgets.inactive.bg_fill = self.button.into();
+        v.widgets.inactive.bg_fill = solid(self.button, 0.45);
         v.widgets.inactive.weak_bg_fill = self.button.into();
         v.widgets.inactive.bg_stroke = egui::Stroke::new(1.0, Color32::from(self.button_border));
         v.widgets.inactive.fg_stroke = egui::Stroke::new(1.0, Color32::from(self.text));
         v.widgets.inactive.corner_radius = cr;
 
-        v.widgets.hovered.bg_fill = self.button_hover.into();
+        v.widgets.hovered.bg_fill = solid(self.button_hover, 0.55);
         v.widgets.hovered.weak_bg_fill = self.button_hover.into();
         v.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, Color32::from(self.accent));
         v.widgets.hovered.fg_stroke = egui::Stroke::new(1.0, Color32::from(self.text));
         v.widgets.hovered.corner_radius = cr;
 
-        v.widgets.active.bg_fill = self.button_active.into();
+        v.widgets.active.bg_fill = solid(self.button_active, 0.65);
         v.widgets.active.weak_bg_fill = self.button_active.into();
         v.widgets.active.bg_stroke = egui::Stroke::new(1.0, Color32::from(self.accent));
         v.widgets.active.fg_stroke = egui::Stroke::new(1.0, Color32::from(self.text));
@@ -321,8 +327,10 @@ impl Theme {
             //
             // Menos en el chrome de paleta: la barra de Windows 98 y XP es un
             // bloque **claro** con relieve sobre un canal más oscuro, y con el
-            // color del texto salía una viga negra cruzando la ventana.
-            foreground_color: !matches!(self.chrome, Chrome::Palette | Chrome::Ribbon) || self.dark,
+            // color del texto salía una viga negra cruzando la ventana. Y en los
+            // temas oscuros, una casi blanca.
+            foreground_color: !matches!(self.chrome, Chrome::Palette | Chrome::Ribbon)
+                && !self.dark,
             ..egui::style::ScrollStyle::solid()
         };
         // El canal por donde corre. `extreme_bg_color` es lo que egui pinta de
@@ -541,6 +549,25 @@ mod tests {
                 "{} apunta a {par}, pero {par} no vuelve",
                 t.name
             );
+        }
+    }
+
+    /// En oscuro la barra tiene que verse sobre su canal, sin ser casi blanca.
+    #[test]
+    fn las_barras_oscuras_se_ven_sin_encandilar() {
+        let luz = |c: Color32| egui::Rgba::from(c).intensity() + 0.05;
+        for (n, src) in BUILTIN {
+            let t = Theme::from_json(src).unwrap();
+            if !t.dark {
+                continue;
+            }
+            let s = t.to_style();
+            assert!(!s.spacing.scroll.foreground_color, "{n}");
+            let w = &s.visuals.widgets;
+            for c in [w.inactive.bg_fill, w.hovered.bg_fill, w.active.bg_fill] {
+                let r = luz(c) / luz(s.visuals.extreme_bg_color);
+                assert!((2.0..10.0).contains(&r), "{n}: contraste {r:.2}");
+            }
         }
     }
 
