@@ -9,7 +9,7 @@ keywords = ["paint", "editor", "raster", "bitmap", "gui"]
 categories = ["multimedia::images", "graphics"]
 authors = ["poncho-ajmv"]
 repository = "https://github.com/poncho-ajmv/lienzo"
-homepage = "https://lienzo.surge.sh/"
+homepage = "https://poncho-ajmv.github.io/Lienzo/"
 
 [package.metadata.winresource]
 ProductName = "Lienzo"

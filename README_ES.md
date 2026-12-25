@@ -11,7 +11,7 @@
 
 <p align="center">
   <a href="https://github.com/poncho-ajmv/Lienzo/releases/latest">Descargar la versión más reciente</a> ·
-  <a href="https://lienzo.surge.sh/es/">Sitio del proyecto</a> ·
+  <a href="https://poncho-ajmv.github.io/Lienzo/es/">Sitio del proyecto</a> ·
   <a href="README.md">Read in English</a>
 </p>
 
@@ -53,7 +53,7 @@ No hay base de datos, ni servidor, ni variables de entorno. Nada que configurar.
 
 ## Descargas e instalación
 
-El [sitio oficial de Lienzo](https://lienzo.surge.sh/) presenta el proyecto,
+El [sitio oficial de Lienzo](https://poncho-ajmv.github.io/Lienzo/) presenta el proyecto,
 todos sus temas y accesos directos a las descargas. Los binarios se publican en
 [GitHub Releases](https://github.com/poncho-ajmv/lienzo/releases).
 

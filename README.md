@@ -11,7 +11,7 @@
 
 <p align="center">
   <a href="https://github.com/poncho-ajmv/Lienzo/releases/latest">Download the latest release</a> ·
-  <a href="https://lienzo.surge.sh/">Project website</a> ·
+  <a href="https://poncho-ajmv.github.io/Lienzo/">Project website</a> ·
   <a href="README_ES.md">Leer en español</a>
 </p>
 
@@ -54,7 +54,7 @@ configure.
 
 ## Downloads and installation
 
-Visit the [official Lienzo website](https://lienzo.surge.sh/) for the project
+Visit the [official Lienzo website](https://poncho-ajmv.github.io/Lienzo/) for the project
 showcase, theme gallery, and download shortcuts. The binaries themselves are
 published on [GitHub Releases](https://github.com/poncho-ajmv/lienzo/releases).
 The website is available in English and Spanish.

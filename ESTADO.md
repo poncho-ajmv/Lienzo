@@ -49,7 +49,7 @@ Lienzo se distribuye exclusivamente como aplicación nativa de escritorio para
 macOS, Windows y Linux. La versión para navegador queda cancelada y no forma
 parte de la planificación del proyecto.
 
-El sitio oficial, <https://lienzo.surge.sh/>, presenta la aplicación y dirige
+El sitio oficial, <https://poncho-ajmv.github.io/Lienzo/>, presenta la aplicación y dirige
 las descargas a GitHub Releases; no ejecuta el editor en el navegador.
 
 ## Protecciones de datos
