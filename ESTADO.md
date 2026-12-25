@@ -1,6 +1,6 @@
 # Estado actual de Lienzo
 
-La versión 0.2.0 está publicada con seis paquetes para Windows, macOS y Linux y
+La versión 0.2.1 está publicada con seis paquetes para Windows, macOS y Linux y
 sus sumas SHA-256 en GitHub Releases. Agrega capas, transparencia real, apertura
 de archivos desde afuera y recuperación del dibujo.
 
@@ -19,14 +19,14 @@ cargo +stable-x86_64-pc-windows-gnu build --release --locked --target-dir target
 - Clippy sin advertencias tratadas como error.
 - Formato de Rust verificado.
 - El ejecutable local, `target-clean/x86_64-pc-windows-gnu/release/lienzo.exe`,
-  informa versión 0.2.0.
+  informa versión 0.2.1.
 - Probado correctamente en Windows x86_64, incluido el cambio repetido entre
   los temas Windows 7, 10 y 11 y el movimiento entre monitores con distintos
   escalados.
-- La validación visual de 0.2.0 sigue pendiente en Linux y macOS; GitHub Actions
+- La validación visual de 0.2.1 sigue pendiente en Linux y macOS; GitHub Actions
   compiló los paquetes para ambos sistemas.
 - DMG, ZIP portable, Setup.exe, AppImage y DEB están publicados
-  para 0.2.0.
+  para 0.2.1.
 
 ## Funciona
 
@@ -63,7 +63,7 @@ anterior.
 Crear o abrir un documento cancela selección, curva o polígono multietapa,
 previsualización, texto flotante y arrastres del documento anterior.
 
-## Distribución 0.2.0
+## Distribución 0.2.1
 
 | Sistema | Portable | Instalador |
 |---|---|---|
@@ -75,6 +75,10 @@ Al hacer push a `main`, GitHub Actions detecta la versión de `Cargo.toml`.
 Siempre ejecuta calidad; sólo si el tag todavía no existe genera los seis
 paquetes y publica el tag y los archivos con su `SHA256SUMS.txt`. No se crea un
 tag manual.
+
+## Cambios de 0.2.1
+
+- Barras, rieles y casillas de los temas oscuros en un tono medio.
 
 ## Cambios de 0.2.0
 

@@ -21,7 +21,7 @@
 
 <p align="center"><strong>Free and open source · MIT license · Native desktop builds</strong></p>
 
-> **Release 0.2.0:** downloads are available for Windows, macOS, and Linux.
+> **Release 0.2.1:** downloads are available for Windows, macOS, and Linux.
 > Windows and macOS have been tested; Linux packages build, but still need
 > validation on a real desktop distribution. Installers are unsigned and may
 > show a first-run security prompt. See [platform requirements](#requirements)
@@ -273,7 +273,7 @@ src/            the modules shown in the diagram above
 assets/         official logo and public screenshots
 themes/         twenty themes in ten families, one light and one dark each
 lang/           ten language tables. es.json is intentionally empty
-site/           the website, plain HTML
+docs/           the website, published by GitHub Pages
 mockups/        HTML sketches used to validate each redesign
 packaging/      metadata and native installer icons
 ESTADO.md       log of what was reviewed, fixed, and remains pending

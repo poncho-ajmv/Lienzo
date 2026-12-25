@@ -21,7 +21,7 @@
 
 <p align="center"><strong>Libre y de código abierto · Licencia MIT · Versiones nativas de escritorio</strong></p>
 
-> **Versión 0.2.0:** hay descargas para Windows, macOS y Linux. Se probó en
+> **Versión 0.2.1:** hay descargas para Windows, macOS y Linux. Se probó en
 > Windows y macOS; los paquetes de Linux compilan, pero falta validarlos en una
 > distribución de escritorio real. Los instaladores no tienen firma comercial
 > y podrían mostrar un aviso de seguridad al abrirlos por primera vez. Consultá
@@ -272,7 +272,7 @@ src/            los módulos del diagrama de arriba
 assets/         logo oficial y capturas públicas
 themes/         veinte temas en diez familias, uno claro y uno oscuro cada una
 lang/           diez tablas de idioma. es.json va vacío a propósito
-site/           la página, HTML simple
+docs/           la página, publicada con GitHub Pages
 mockups/        los bocetos HTML con los que se validó cada rediseño
 packaging/      metadatos e iconos nativos de los instaladores
 ESTADO.md       la bitácora: qué se revisó, qué se corrigió, qué falta
