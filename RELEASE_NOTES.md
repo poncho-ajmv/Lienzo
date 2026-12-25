@@ -1,28 +1,14 @@
-# Lienzo 0.2.0
+# Lienzo 0.2.1
 
-A classic Paint alternative for Windows, macOS, and Linux, now with layers,
-real transparency, and crash recovery.
-
-## New
-
-- **Layers:** add, duplicate, reorder, merge, hide, rename, and fade them. Save
-  as `.lienzo` to keep them.
-- **Transparency:** transparent images open, paste, and save with their holes.
-- **Crash recovery:** unsaved work is copied every 15 seconds and offered again
-  if Lienzo closes unexpectedly.
-- **Open files from outside:** drop an image on the window, or use "Open with"
-  on Windows and Linux.
-- **Rotate a selection** to any angle with the round handle.
-- Shapes are previewed with their real thickness, color, and fill.
-- Open and save WebP, ICO, TGA, and PPM too.
+A small update for the dark themes.
 
 ## Fixes
 
-- Saving as JPEG works. A failed save never damages the previous file.
-- Rotate, crop, skew, and resize can be undone and redone.
-- Free-form selection no longer affects pixels outside the outline.
-- Photos open with the right orientation, and oversized images show a message
-  instead of closing the app.
+- Scroll bars, slider rails, and checkboxes in dark themes use a medium tone.
+  They were almost white, or too close to the panel color to be seen.
+
+Layers, transparency, and crash recovery arrived in
+[0.2.0](https://github.com/poncho-ajmv/Lienzo/releases/tag/v0.2.0).
 
 ## Packages
 
