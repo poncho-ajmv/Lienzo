@@ -5,8 +5,8 @@
 <h1 align="center">Lienzo</h1>
 
 <p align="center">
-  A simple, Paint-inspired desktop image editor for Windows, macOS, and Linux.<br>
-  Draw with familiar tools and choose from 20 themes, including classic Windows styles.
+  <strong>A classic Paint alternative</strong> for Windows, macOS, and Linux.<br>
+  Familiar tools, real transparency, layers, and 20 themes, including classic Windows styles.
 </p>
 
 <p align="center">
@@ -21,7 +21,7 @@
 
 <p align="center"><strong>Free and open source · MIT license · Native desktop builds</strong></p>
 
-> **Release 0.1.9:** downloads are available for Windows, macOS, and Linux.
+> **Release 0.2.0:** downloads are available for Windows, macOS, and Linux.
 > Windows and macOS have been tested; Linux packages build, but still need
 > validation on a real desktop distribution. Installers are unsigned and may
 > show a first-run security prompt. See [platform requirements](#requirements)
@@ -57,7 +57,7 @@ configure.
 Visit the [official Lienzo website](https://lienzo.surge.sh/) for the project
 showcase, theme gallery, and download shortcuts. The binaries themselves are
 published on [GitHub Releases](https://github.com/poncho-ajmv/lienzo/releases).
-The website is currently available in Spanish.
+The website is available in English and Spanish.
 
 | System | Portable | System installation |
 |---|---|---|
@@ -111,10 +111,33 @@ saved automatically for the next session.
 
 ### Selection and mirroring
 
+To rotate the selection, drag the round handle above it, or inside it when
+there is no room above. Hold `Shift` to rotate in 15° steps.
+
 After selecting or pasting an image, drag any resize handle through the
 opposite edge to mirror the selection on that axis. Crossing the edge again
 restores its original orientation. **Image → Flip horizontal/vertical** applies
 to the active selection; without a selection, it transforms the whole canvas.
+
+### Layers and transparency
+
+Open the layers panel from the **Layers** button in the status bar or from
+**View → Layers**. You can add, duplicate, reorder, merge, hide, rename, and
+fade layers. Tools always paint on the selected layer.
+
+- Transparent images keep their transparency. On the background, erasing leaves
+  Color 2; on every other layer it leaves a hole. Hide or delete the background
+  to save a transparent PNG.
+- PNG, WebP, TIFF, TGA, GIF, and ICO keep transparency. JPEG, BMP, and PPM are
+  saved on white.
+- Only a `.lienzo` file keeps the layers. Any other format saves what you see.
+
+### Opening files and recovery
+
+Drop an image on the window, use **Open with** on Windows and Linux, or run
+`lienzo picture.png`. While a drawing has unsaved changes, Lienzo keeps a
+recovery copy every 15 seconds; after a crash or power cut it offers to restore
+it. The copy is deleted once you save or choose not to.
 
 ### View and zoom
 
@@ -133,9 +156,9 @@ the cursor to indicate horizontal, vertical, or diagonal resizing.
 ## Appearance and themes
 
 Lienzo adapts both its colors and the arrangement of its tools. This is the
-application on macOS using the Windows 10 theme:
+application using the Windows 10 theme:
 
-[![Lienzo on macOS with the Windows 10 theme](assets/screenshots/lienzo-principal.png)](assets/screenshots/lienzo-principal.png)
+[![Lienzo with the Windows 10 theme](assets/screenshots/lienzo-principal.png)](assets/screenshots/lienzo-principal.png)
 
 It includes **20 themes in 10 families**, each with a light and dark variant.
 The gallery contains screenshots from the real application and separates both
@@ -160,7 +183,7 @@ C4Context
   Person(person, "Person drawing", "Opens, edits, and saves images")
   System(lienzo, "Lienzo", "Desktop image editor. One native executable")
 
-  System_Ext(files, "File system", "PNG JPEG BMP GIF TIFF ICO")
+  System_Ext(files, "File system", "PNG JPEG WebP BMP GIF TIFF ICO TGA PPM and .lienzo")
   System_Ext(clipboard, "System clipboard", "Images in both directions")
   System_Ext(gpu, "GPU", "OpenGL through glow")
 
@@ -195,11 +218,13 @@ C4Component
     Component(text, "Text", "src/text.rs", "Transfers font glyphs onto the canvas")
     Component(doc, "Document", "src/doc.rs", "Tools selection and drags")
     Component(shapes, "Shapes", "src/shapes.rs", "Seventy-three shapes and nine brushes")
-    Component(canvas, "Canvas", "src/canvas.rs", "Pixels and rectangle-based history")
+    Component(canvas, "Canvas", "src/canvas.rs", "Layers and rectangle-based history")
+    Component(project, "Project", "src/project.rs", "The .lienzo file and recovery copies")
   }
 
   Rel(person, main, "Uses")
   Rel(main, files, "Opens and saves")
+  Rel(main, project, "Saves layers and copies")
   Rel(main, ui, "Requests the screen and receives commands")
   Rel(ui, theme, "Reads tokens")
   Rel(ui, lang, "Translates every string")
@@ -244,10 +269,11 @@ new arrangement from a file.
 ## Project structure
 
 ```
-src/            the eight modules shown in the diagram above
+src/            the modules shown in the diagram above
 assets/         official logo and public screenshots
 themes/         twenty themes in ten families, one light and one dark each
 lang/           ten language tables. es.json is intentionally empty
+site/           the website, plain HTML
 mockups/        HTML sketches used to validate each redesign
 packaging/      metadata and native installer icons
 ESTADO.md       log of what was reviewed, fixed, and remains pending
@@ -285,7 +311,10 @@ works in both directions.
 To add a built-in theme, place its JSON file in `themes/`, add its line to
 `BUILTIN` in `src/theme.rs`, and rebuild. You can also leave an additional JSON
 file under `themes/`; it is loaded at startup without rebuilding as long as its
-name does not duplicate an embedded theme.
+name does not duplicate an embedded theme. For the installed app, that folder lives inside the data
+directory: `%APPDATA%\Lienzo\data\themes` on Windows,
+`~/Library/Application Support/Lienzo/themes` on macOS and
+`~/.local/share/lienzo/themes` on Linux.
 
 ## Languages
 
@@ -318,7 +347,8 @@ cursor.
 The nine tools, nine brushes, seventy-three shapes, undo and redo, rectangular
 and free-form selection with eight resize handles and an outline that follows
 the lasso, direct horizontal and vertical mirroring, text with real fonts,
-opening and saving six formats, native printing and preview, two-way clipboard,
+layers and transparency, opening and saving nine
+image formats plus `.lienzo` projects, crash recovery, native printing and preview, two-way clipboard,
 twenty themes, ten languages, configurable zoom from 12.5% to 800%, Canvas-only
 view, and persistence across sessions.
 

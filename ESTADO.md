@@ -36,7 +36,6 @@ cargo +stable-x86_64-pc-windows-gnu build --release --locked --target-dir target
 - Texto rasterizado con las fuentes integradas de egui.
 - Historial por rectángulos con deshacer y rehacer.
 - Apertura y guardado de PNG, JPEG, BMP, GIF y TIFF; apertura de ICO.
-- Importación RGBA compuesta sobre el lienzo opaco.
 - Portapapeles de imágenes en los dos sentidos.
 - Veinte temas embebidos, temas JSON adicionales y diez idiomas.
 - Ocho chromes: Ribbon, Palette, Mac, GNOME, KDE, Studio, Neon y Holo.
@@ -76,6 +75,38 @@ Al hacer push a `main`, GitHub Actions detecta la versión de `Cargo.toml`.
 Siempre ejecuta calidad; sólo si el tag todavía no existe genera los seis
 paquetes y publica el tag y los archivos con su `SHA256SUMS.txt`. No se crea un
 tag manual.
+
+## Cambios de 0.2.0, sin publicar
+
+- Capas: agregar, duplicar, ordenar, unir, ocultar, renombrar y opacidad, todo
+  con deshacer. Girar, voltear, recortar y cambiar el tamaño valen para todas.
+- Transparencia real al abrir, pegar, borrar y guardar en PNG, WebP, TIFF, TGA,
+  GIF e ICO. Los huecos se ven como un damero.
+- Archivos `.lienzo`, que conservan las capas. Guardar un dibujo con capas sobre
+  una imagen pregunta primero dónde.
+- Se abren archivos arrastrándolos a la ventana, con Abrir con (Windows y Linux)
+  o por línea de comandos. En macOS sólo arrastrando.
+- Copia de recuperación cada 15 segundos en `recovery/`, dentro de la carpeta de
+  datos. El texto a medio escribir no se incluye.
+
+- Guardar y exportar en JPEG funciona. Todo guardado pasa por un archivo
+  temporal: si falla, el archivo anterior queda intacto y un diálogo lo avisa.
+- Se abre, guarda y exporta también en WebP, ICO, TGA y PPM. JPEG se guarda con
+  calidad 95 y un nombre sin extensión se guarda como PNG.
+- La selección se gira con un tirador redondo, a cualquier ángulo; Shift va de
+  15° en 15°. Los píxeles se remuestrean una sola vez, al bajarla.
+- Las formas se ven al dibujarlas con su grosor, color, relleno y textura.
+- Girar, recortar, sesgar y cambiar el tamaño se pueden deshacer y rehacer.
+- La selección libre ya no borra, copia ni invierte lo que queda fuera del lazo.
+- Deshacer o rehacer con una selección o un polígono a medias no corrompe el
+  historial, y mover una selección varias veces es un solo paso.
+- Las fotos se abren según su orientación EXIF. Una imagen que supera el máximo
+  de la placa de video se rechaza con un mensaje en vez de cerrar la aplicación.
+- Pegar cuenta como cambio sin guardar; escribir en los campos de zoom y grosor
+  no activa atajos, y volver de otra aplicación no pega solo.
+- Sesgar en los dos ejes no recorta, y estirar una selección se topa en el borde.
+- Nuevo conserva los colores. Los mensajes, diálogos y ayudas están traducidos.
+- Los temas propios también se cargan desde la carpeta de datos.
 
 ## Cambios de 0.1.8
 
@@ -172,8 +203,9 @@ tag manual.
 ## Arquitectura breve
 
 `main.rs` controla ventana, archivos y diálogos; `ui.rs` dibuja los ocho
-chromes; `doc.rs` gobierna herramientas y selección; `canvas.rs` conserva los
-píxeles y el historial; `shapes.rs` rasteriza formas y pinceles; `text.rs`
+chromes; `doc.rs` gobierna herramientas y selección; `canvas.rs` conserva las
+capas y el historial; `project.rs` lee y escribe `.lienzo` y las copias de
+recuperación; `shapes.rs` rasteriza formas y pinceles; `text.rs`
 rasteriza texto; `theme.rs` y `lang.rs` manejan apariencia e idioma.
 
 El detalle de uso, instalación y decisiones técnicas vive en `README.md`.

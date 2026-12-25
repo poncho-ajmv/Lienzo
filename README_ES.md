@@ -5,8 +5,8 @@
 <h1 align="center">Lienzo</h1>
 
 <p align="center">
-  Un editor de imágenes de escritorio, sencillo e inspirado en Paint,<br>
-  para Windows, macOS y Linux. Incluye 20 temas, entre ellos los estilos clásicos de Windows.
+  <strong>Una alternativa clásica a Paint</strong> para Windows, macOS y Linux.<br>
+  Herramientas conocidas, transparencia real, capas y 20 temas, incluidos los clásicos de Windows.
 </p>
 
 <p align="center">
@@ -21,7 +21,7 @@
 
 <p align="center"><strong>Libre y de código abierto · Licencia MIT · Versiones nativas de escritorio</strong></p>
 
-> **Versión 0.1.9:** hay descargas para Windows, macOS y Linux. Se probó en
+> **Versión 0.2.0:** hay descargas para Windows, macOS y Linux. Se probó en
 > Windows y macOS; los paquetes de Linux compilan, pero falta validarlos en una
 > distribución de escritorio real. Los instaladores no tienen firma comercial
 > y podrían mostrar un aviso de seguridad al abrirlos por primera vez. Consultá
@@ -109,11 +109,34 @@ guardan solos para la próxima vez.
 
 ### Selección y reflejo
 
+Para girar la selección, arrastrá el tirador redondo que aparece arriba, o
+adentro si arriba no hay lugar. Con `Shift` gira de 15° en 15°.
+
 Después de seleccionar o pegar una imagen, arrastrá cualquier manija a través
 del borde opuesto para reflejar la selección sobre ese eje. Al cruzar el borde
 de regreso recupera su orientación original. **Imagen → Voltear horizontal o
 verticalmente** actúa sobre la selección activa; sin selección transforma todo
 el lienzo.
+
+### Capas y transparencia
+
+El panel de capas se abre con el botón **Capas** de la barra de estado o desde
+**Ver → Capas**. Se pueden agregar, duplicar, ordenar, unir, ocultar, renombrar
+y hacer translúcidas. Las herramientas pintan siempre en la capa elegida.
+
+- Las imágenes transparentes conservan su transparencia. En el fondo, borrar
+  deja el Color 2; en las demás capas deja un hueco. Para guardar un PNG
+  transparente, ocultá o borrá el fondo.
+- PNG, WebP, TIFF, TGA, GIF e ICO guardan la transparencia. JPEG, BMP y PPM se
+  guardan sobre blanco.
+- Sólo un archivo `.lienzo` conserva las capas. Los demás guardan lo que se ve.
+
+### Abrir archivos y recuperar dibujos
+
+Soltá una imagen sobre la ventana, usá **Abrir con** en Windows y Linux, o
+ejecutá `lienzo foto.png`. Mientras haya cambios sin guardar, Lienzo hace una
+copia cada 15 segundos; si se cierra de golpe, ofrece recuperarla. La copia se
+borra al guardar o al elegir no hacerlo.
 
 ### Vista y zoom
 
@@ -133,9 +156,9 @@ vertical o diagonal.
 ## Apariencia y temas
 
 Lienzo adapta tanto los colores como la distribución de sus herramientas. Esta
-es la aplicación en macOS con el tema Windows 10:
+es la aplicación con el tema Windows 10:
 
-[![Lienzo en macOS con el tema Windows 10](assets/screenshots/lienzo-principal.png)](assets/screenshots/lienzo-principal.png)
+[![Lienzo con el tema Windows 10](assets/screenshots/lienzo-principal.png)](assets/screenshots/lienzo-principal.png)
 
 Incluye **20 temas en 10 familias**, cada una con variante clara y oscura. La
 galería reúne capturas de la aplicación real y separa ambos modos para que cada
@@ -160,7 +183,7 @@ C4Context
   Person(persona, "Quien dibuja", "Abre imágenes las edita y las guarda")
   System(lienzo, "Lienzo", "Editor de imágenes de escritorio. Un ejecutable nativo")
 
-  System_Ext(archivos, "Sistema de archivos", "PNG JPEG BMP GIF TIFF ICO")
+  System_Ext(archivos, "Sistema de archivos", "PNG JPEG WebP BMP GIF TIFF ICO TGA PPM")
   System_Ext(portapapeles, "Portapapeles del sistema", "Imágenes en los dos sentidos")
   System_Ext(gpu, "GPU", "OpenGL vía glow")
 
@@ -195,7 +218,8 @@ C4Component
     Component(text, "Texto", "src/text.rs", "Pasa las letras de la fuente al lienzo")
     Component(doc, "Documento", "src/doc.rs", "Herramientas selección y arrastres")
     Component(shapes, "Formas", "src/shapes.rs", "Setenta y tres formas y nueve pinceles")
-    Component(canvas, "Lienzo", "src/canvas.rs", "Píxeles e historial por rectángulos")
+    Component(canvas, "Lienzo", "src/canvas.rs", "Capas e historial por rectángulos")
+    Component(project, "Proyecto", "src/project.rs", "El archivo .lienzo y las copias de recuperación")
   }
 
   Rel(persona, main, "Usa")
@@ -244,10 +268,11 @@ inventar un armado nuevo desde un archivo.
 ## Estructura del proyecto
 
 ```
-src/            los ocho módulos del diagrama de arriba
+src/            los módulos del diagrama de arriba
 assets/         logo oficial y capturas públicas
 themes/         veinte temas en diez familias, uno claro y uno oscuro cada una
 lang/           diez tablas de idioma. es.json va vacío a propósito
+site/           la página, HTML simple
 mockups/        los bocetos HTML con los que se validó cada rediseño
 packaging/      metadatos e iconos nativos de los instaladores
 ESTADO.md       la bitácora: qué se revisó, qué se corrigió, qué falta
@@ -284,7 +309,10 @@ al tema de al lado. Un test verifica que la pareja sea de ida y de vuelta.
 Para agregar uno de fábrica: poné el JSON en `themes/`, sumá la línea en
 `BUILTIN` de `src/theme.rs` y recompilá. También podés dejar un JSON adicional
 en `themes/`: se carga al arrancar sin recompilar, siempre que su nombre no
-duplique uno embebido.
+duplique uno embebido. En la app instalada, esa carpeta va
+dentro de la de datos: `%APPDATA%\Lienzo\data\themes` en Windows,
+`~/Library/Application Support/Lienzo/themes` en macOS y
+`~/.local/share/lienzo/themes` en Linux.
 
 ## Idiomas
 
@@ -317,7 +345,8 @@ el cursor correcto.
 Las nueve herramientas, los nueve pinceles, las setenta y tres formas, deshacer
 y rehacer, selección rectangular y libre con estirado por las ocho manijas y
 un contorno que sigue el lazo, reflejo horizontal y vertical directo, texto con
-fuentes de verdad, abrir y guardar en seis formatos, impresión y vista previa
+fuentes de verdad, capas y transparencia, abrir y guardar en nueve
+formatos de imagen y en proyectos `.lienzo`, recuperación tras un cierre, impresión y vista previa
 nativas, portapapeles en los dos sentidos, veinte temas, diez idiomas, zoom
 configurable de 12,5 % a 800 %, vista Solo lienzo y todo eso guardado entre
 sesiones.
