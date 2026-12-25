@@ -1,8 +1,8 @@
 # Estado actual de Lienzo
 
-La versión 0.1.9 está publicada con seis paquetes para Windows, macOS y Linux y
-sus sumas SHA-256 en GitHub Releases. Corrige un bloqueo de Windows al mover la
-ventana entre monitores con distintos escalados de pantalla.
+La versión 0.2.0 está publicada con seis paquetes para Windows, macOS y Linux y
+sus sumas SHA-256 en GitHub Releases. Agrega capas, transparencia real, apertura
+de archivos desde afuera y recuperación del dibujo.
 
 ## Validación
 
@@ -19,14 +19,14 @@ cargo +stable-x86_64-pc-windows-gnu build --release --locked --target-dir target
 - Clippy sin advertencias tratadas como error.
 - Formato de Rust verificado.
 - El ejecutable local, `target-clean/x86_64-pc-windows-gnu/release/lienzo.exe`,
-  informa versión 0.1.9.
+  informa versión 0.2.0.
 - Probado correctamente en Windows x86_64, incluido el cambio repetido entre
   los temas Windows 7, 10 y 11 y el movimiento entre monitores con distintos
   escalados.
-- La validación visual de 0.1.9 sigue pendiente en Linux y macOS; GitHub Actions
+- La validación visual de 0.2.0 sigue pendiente en Linux y macOS; GitHub Actions
   compiló los paquetes para ambos sistemas.
-- DMG, ZIP portable, Setup.exe, AppImage y DEB están publicados y verificados
-  para 0.1.9.
+- DMG, ZIP portable, Setup.exe, AppImage y DEB están publicados
+  para 0.2.0.
 
 ## Funciona
 
@@ -63,7 +63,7 @@ anterior.
 Crear o abrir un documento cancela selección, curva o polígono multietapa,
 previsualización, texto flotante y arrastres del documento anterior.
 
-## Distribución 0.1.9
+## Distribución 0.2.0
 
 | Sistema | Portable | Instalador |
 |---|---|---|
@@ -76,7 +76,7 @@ Siempre ejecuta calidad; sólo si el tag todavía no existe genera los seis
 paquetes y publica el tag y los archivos con su `SHA256SUMS.txt`. No se crea un
 tag manual.
 
-## Cambios de 0.2.0, sin publicar
+## Cambios de 0.2.0
 
 - Capas: agregar, duplicar, ordenar, unir, ocultar, renombrar y opacidad, todo
   con deshacer. Girar, voltear, recortar y cambiar el tamaño valen para todas.
