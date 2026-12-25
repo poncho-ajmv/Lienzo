@@ -51,6 +51,7 @@ pub enum Cmd {
     ToggleRulers,
     ToggleStatusBar,
     ToggleThumbnail,
+    ToggleLayers,
     FullScreen,
     /// Oculta el chrome para dejar sólo el área de dibujo; Escape lo restaura.
     ToggleCanvasOnly,
@@ -296,6 +297,7 @@ pub enum Ico {
     FullScreen,
     CanvasOnly,
     Thumbnail,
+    Layers,
     Palette,
     FlipH,
     FlipV,
@@ -603,6 +605,18 @@ fn small_icon(ui: &Ui, r: Rect, ico: Ico, col: Color32) {
                 s,
                 egui::StrokeKind::Inside,
             );
+        }
+        // Tres hojas apiladas, vistas de costado.
+        Ico::Layers => {
+            for y in [0.34, 0.50, 0.66] {
+                let rombo = [
+                    pt(0.5, y - 0.20),
+                    pt(0.90, y),
+                    pt(0.5, y + 0.20),
+                    pt(0.10, y),
+                ];
+                p.add(egui::Shape::closed_line(rombo.to_vec(), s));
+            }
         }
         // Paleta de pintor, monocroma. Los cuatro pegotes eran rojo, amarillo,
         // verde y azul fijos: en un tema oscuro no combinaban con nada, y en
@@ -1691,6 +1705,7 @@ pub struct UiOut {
     pub show_grid: bool,
     pub show_status: bool,
     pub show_thumbnail: bool,
+    pub show_layers: bool,
     pub zoom: f32,
     /// Qué botones lleva la barra de acceso rápido, y dónde va.
     pub qat: [bool; ALL_QAT.len()],
@@ -1715,6 +1730,7 @@ pub struct UiIn {
     pub show_grid: bool,
     pub show_status: bool,
     pub show_thumbnail: bool,
+    pub show_layers: bool,
     pub zoom: f32,
     pub qat: [bool; ALL_QAT.len()],
     pub qat_below: bool,
@@ -1747,6 +1763,7 @@ impl UiOut {
             show_grid: i.show_grid,
             show_status: i.show_status,
             show_thumbnail: i.show_thumbnail,
+            show_layers: i.show_layers,
             zoom: i.zoom,
             qat: i.qat,
             qat_below: i.qat_below,
@@ -2448,8 +2465,8 @@ fn text_tab(
 fn view_tab(ui: &mut Ui, theme: &Theme, band: Rect, themes: &[(String, usize)], out: &mut UiOut) {
     ribbon_group(ui, theme, band, lang::t("Zoom"), |ui| {
         for (label, ico, cmd) in [
-            ("Acercar", Ico::ZoomIn, Cmd::ZoomIn),
-            ("Alejar", Ico::ZoomOut, Cmd::ZoomOut),
+            (lang::t("Acercar"), Ico::ZoomIn, Cmd::ZoomIn),
+            (lang::t("Alejar"), Ico::ZoomOut, Cmd::ZoomOut),
             ("100%", Ico::Zoom100, Cmd::Zoom100),
         ] {
             if big_plain(ui, theme, label, Icon::I(ico), false) {
@@ -2461,9 +2478,13 @@ fn view_tab(ui: &mut Ui, theme: &Theme, band: Rect, themes: &[(String, usize)], 
     ribbon_group(ui, theme, band, lang::t("Mostrar u ocultar"), |ui| {
         column(ui, 136.0, 66.0, |ui| {
             for (label, on, cmd) in [
-                ("Reglas", out.show_rulers, Cmd::ToggleRulers),
-                ("Cuadrícula", out.show_grid, Cmd::ToggleGrid),
-                ("Barra de estado", out.show_status, Cmd::ToggleStatusBar),
+                (lang::t("Reglas"), out.show_rulers, Cmd::ToggleRulers),
+                (lang::t("Cuadrícula"), out.show_grid, Cmd::ToggleGrid),
+                (
+                    lang::t("Barra de estado"),
+                    out.show_status,
+                    Cmd::ToggleStatusBar,
+                ),
             ] {
                 if check_row(ui, theme, label, on) {
                     out.cmds.push(cmd);
@@ -2499,6 +2520,15 @@ fn view_tab(ui: &mut Ui, theme: &Theme, band: Rect, themes: &[(String, usize)], 
             out.show_thumbnail,
         ) {
             out.cmds.push(Cmd::ToggleThumbnail);
+        }
+        if big_plain(
+            ui,
+            theme,
+            lang::t("Capas"),
+            Icon::I(Ico::Layers),
+            out.show_layers,
+        ) {
+            out.cmds.push(Cmd::ToggleLayers);
         }
     });
 
@@ -3488,7 +3518,11 @@ fn context_bar(
                     tb.opaque = true;
                 }
             } else {
-                ctx_hint(ui, theme, "Arrastrá sobre el lienzo para abrir un cuadro");
+                ctx_hint(
+                    ui,
+                    theme,
+                    lang::t("Arrastrá sobre el lienzo para abrir un cuadro"),
+                );
             }
         }
 
@@ -3506,8 +3540,12 @@ fn context_bar(
             }
         }
 
-        Tool::Fill => ctx_hint(ui, theme, "Tocá una zona para rellenarla con el Color 1"),
-        Tool::Picker => ctx_hint(ui, theme, "Tocá el lienzo para tomar un color"),
+        Tool::Fill => ctx_hint(
+            ui,
+            theme,
+            lang::t("Tocá una zona para rellenarla con el Color 1"),
+        ),
+        Tool::Picker => ctx_hint(ui, theme, lang::t("Tocá el lienzo para tomar un color")),
 
         Tool::Magnifier => {
             if ctx_text(ui, theme, "−", false) {
@@ -4863,7 +4901,7 @@ fn neon_chrome(ui: &mut Ui, doc: &mut Doc, theme: &Theme, out: &mut UiOut) {
                                 doc.width = *w;
                             }
                         }
-                        neon_label(ui, theme, "Grosor");
+                        neon_label(ui, theme, lang::t("Grosor"));
                     });
                 },
             );
@@ -5371,7 +5409,7 @@ fn help_menu(ui: &mut Ui, out: &mut UiOut) {
 }
 
 fn view_menu(ui: &mut Ui, themes: &[(String, usize)], out: &mut UiOut) {
-    ui.menu_button("Ver", |ui| {
+    ui.menu_button(lang::t("Ver"), |ui| {
         menu_items(
             ui,
             out,

@@ -14,6 +14,40 @@ use ecolor::Color32;
 /// operaciones que tocan todo el lienzo degradan con gracia.
 pub const MAX_UNDO_BYTES: usize = 256 << 20;
 
+/// Tope de píxeles de un lienzo: 512 MB por copia. Más que eso agota la memoria.
+const MAX_PIXELS: usize = 1 << 27;
+
+/// Si un lienzo de `w` × `h` entra en memoria y en una textura de lado `max_side`.
+pub fn fits(w: usize, h: usize, max_side: usize) -> bool {
+    w <= max_side && h <= max_side && w.saturating_mul(h) <= MAX_PIXELS
+}
+
+/// Si `n` capas de `w` × `h` entran en memoria.
+pub fn layers_fit(w: usize, h: usize, n: usize) -> bool {
+    w.saturating_mul(h).saturating_mul(n) <= MAX_PIXELS
+}
+
+/// Origen y tamaño de la caja que contiene un lienzo sesgado: `(x, y, ancho, alto)`.
+/// El sesgo vertical se aplica sobre el ancho ya sesgado, así que uno agranda al otro.
+fn skew_box(w: usize, h: usize, tx: f32, ty: f32) -> (f32, f32, usize, usize) {
+    let (w, h) = (w as f32, h as f32);
+    let (mut x0, mut y0, mut x1, mut y1) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    for (x, y) in [(w, 0.0), (0.0, h), (w, h)] {
+        let sx = x + tx * y;
+        let sy = y + ty * sx;
+        (x0, y0) = (x0.min(sx), y0.min(sy));
+        (x1, y1) = (x1.max(sx), y1.max(sy));
+    }
+    (x0, y0, (x1 - x0).ceil() as usize, (y1 - y0).ceil() as usize)
+}
+
+/// El tamaño que tendría el lienzo después de `Canvas::skew`.
+pub fn skewed_size(w: usize, h: usize, deg_x: f32, deg_y: f32) -> (usize, usize) {
+    let (tx, ty) = (deg_x.to_radians().tan(), deg_y.to_radians().tan());
+    let (_, _, w, h) = skew_box(w, h, tx, ty);
+    (w, h)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Rect {
     pub x: usize,
@@ -62,31 +96,120 @@ impl Rect {
     pub fn area(self) -> usize {
         self.w * self.h
     }
+}
 
-    pub fn contains(self, x: i32, y: i32) -> bool {
-        x >= self.x as i32
-            && y >= self.y as i32
-            && x < (self.x + self.w) as i32
-            && y < (self.y + self.h) as i32
+/// Una capa. Los píxeles de la capa **activa** no están acá sino en `Canvas::px`:
+/// así las herramientas pintan sobre un buffer suelto, sin indirección por píxel.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Layer {
+    pub name: String,
+    pub visible: bool,
+    /// De 0 a 100.
+    pub opacity: u8,
+    /// Es un fondo sin huecos, como el lienzo blanco de Paint: borrar deja el
+    /// Color 2. En las demás capas borrar deja transparente.
+    pub solid: bool,
+    pub px: Vec<Color32>,
+}
+
+impl Layer {
+    fn new(name: String, solid: bool, px: Vec<Color32>) -> Self {
+        Self {
+            name,
+            visible: true,
+            opacity: 100,
+            solid,
+            px,
+        }
+    }
+
+    /// La misma capa con otros píxeles.
+    fn with(&self, px: Vec<Color32>) -> Self {
+        Self {
+            name: self.name.clone(),
+            px,
+            ..*self
+        }
     }
 }
 
-/// Los píxeles que había en `r` antes de una operación.
-struct Patch {
-    r: Rect,
-    px: Vec<Color32>,
+/// Un cambio que se puede aplicar. Aplicarlo devuelve el que lo deshace, así que
+/// deshacer, rehacer y hacer son la misma función.
+enum Patch {
+    /// Los píxeles de un rectángulo de una capa.
+    Region {
+        layer: usize,
+        r: Rect,
+        px: Vec<Color32>,
+    },
+    /// Todo el dibujo: para lo que cambia el tamaño.
+    Whole {
+        size: (usize, usize),
+        active: usize,
+        layers: Vec<Layer>,
+    },
+    Insert(usize, Layer),
+    Remove(usize),
+    Swap(usize, usize),
+    Meta {
+        layer: usize,
+        name: String,
+        visible: bool,
+        opacity: u8,
+    },
+    /// Varios en un solo paso. Se aplican del último al primero.
+    Group(Vec<Patch>),
 }
 
 impl Patch {
     fn bytes(&self) -> usize {
-        self.px.len() * std::mem::size_of::<Color32>()
+        let px = |n: usize| n * std::mem::size_of::<Color32>();
+        match self {
+            Self::Region { px: p, .. } => px(p.len()),
+            Self::Whole { layers, .. } => px(layers.iter().map(|l| l.px.len()).sum()),
+            Self::Insert(_, l) => px(l.px.len()),
+            Self::Group(all) => all.iter().map(Self::bytes).sum(),
+            _ => 0,
+        }
     }
+}
+
+/// Pone `s` encima de `d`. Los dos están premultiplicados.
+#[inline]
+fn over(d: Color32, s: Color32) -> Color32 {
+    let rest = 255 - s.a() as u32;
+    if rest == 0 || d == Color32::TRANSPARENT {
+        return s;
+    }
+    let mix = |s: u8, d: u8| (s as u32 + (d as u32 * rest + 127) / 255).min(255) as u8;
+    Color32::from_rgba_premultiplied(
+        mix(s.r(), d.r()),
+        mix(s.g(), d.g()),
+        mix(s.b(), d.b()),
+        mix(s.a(), d.a()),
+    )
+}
+
+/// `c` con su opacidad multiplicada por `percent`.
+#[inline]
+fn fade(c: Color32, percent: u8) -> Color32 {
+    if percent >= 100 {
+        return c;
+    }
+    let f = |v: u8| ((v as u32 * percent as u32 + 50) / 100) as u8;
+    Color32::from_rgba_premultiplied(f(c.r()), f(c.g()), f(c.b()), f(c.a()))
 }
 
 pub struct Canvas {
     pub w: usize,
     pub h: usize,
+    /// Los píxeles de la capa activa.
     px: Vec<Color32>,
+    /// De abajo hacia arriba.
+    layers: Vec<Layer>,
+    active: usize,
+    /// Sube con cada cambio: el autoguardado sabe si hay algo nuevo.
+    pub rev: u64,
     /// Copia tomada al empezar el trazo. Se reusa siempre: una sola asignación en
     /// toda la vida del programa, después es sólo un memcpy.
     scratch: Vec<Color32>,
@@ -110,6 +233,9 @@ impl Canvas {
             w,
             h,
             px: vec![Color32::WHITE; w * h],
+            layers: vec![Layer::new(String::new(), true, Vec::new())],
+            active: 0,
+            rev: 0,
             scratch: Vec::new(),
             dirty: None,
             stroke: false,
@@ -121,6 +247,8 @@ impl Canvas {
         }
     }
 
+    /// La capa activa sola. Lo que se ve es `flatten`.
+    #[cfg(test)]
     pub fn pixels(&self) -> &[Color32] {
         &self.px
     }
@@ -176,11 +304,16 @@ impl Canvas {
         }
         let Some(d) = self.geti(x, y) else { return };
         let mix = |s: u8, d: u8| {
-            (s as f32 * a + d as f32 * (1.0 - a))
+            (s as f32 * a + d as f32 * (1.0 - a * c.a() as f32 / 255.0))
                 .round()
                 .clamp(0.0, 255.0) as u8
         };
-        let out = Color32::from_rgb(mix(c.r(), d.r()), mix(c.g(), d.g()), mix(c.b(), d.b()));
+        let out = Color32::from_rgba_premultiplied(
+            mix(c.r(), d.r()),
+            mix(c.g(), d.g()),
+            mix(c.b(), d.b()),
+            mix(c.a(), d.a()),
+        );
         self.set(x, y, out);
     }
 
@@ -194,13 +327,15 @@ impl Canvas {
         }
         self.dirty = Some(self.dirty.map_or(r, |d| d.union(r)));
         self.upload = Some(self.upload.map_or(r, |u| u.union(r)));
-        self.dirty_file = true;
+        self.touch();
     }
 
-    /// Las operaciones que cambian `w`/`h` no se pueden representar con un
-    /// patch, así que cortan el historial. Y tienen que tirar también el trazo
-    /// en curso: `scratch` quedaría con el stride viejo y `extract` leería
-    /// fuera de rango.
+    pub fn touch(&mut self) {
+        self.dirty_file = true;
+        self.rev += 1;
+    }
+
+    /// Un documento nuevo no comparte historial con el anterior.
     fn reset_history(&mut self) {
         self.undo.clear();
         self.redo.clear();
@@ -244,19 +379,45 @@ impl Canvas {
         self.stroke = true;
     }
 
-    pub fn end_stroke(&mut self) {
-        self.stroke = false;
-        let Some(r) = self.dirty.take() else { return };
-        if self.scratch.len() != self.px.len() {
-            // El lienzo cambió de tamaño en el medio: no hay patch coherente.
+    /// Borra lo pintado por el trazo en curso y lo deja abierto. Es la vista
+    /// previa de las formas: se pintan de verdad y se rehacen en cada tirón.
+    pub fn restart_stroke(&mut self) {
+        if !self.stroke {
             return;
         }
-        let patch = Patch {
+        if let Some(r) = self.dirty {
+            let px = extract(&self.scratch, self.w, r);
+            blit(&mut self.px, self.w, r, &px);
+            self.mark(r);
+            self.dirty = None;
+        }
+    }
+
+    pub fn end_stroke(&mut self) {
+        // Sin trazo abierto, `scratch` es de una operación anterior.
+        if !std::mem::take(&mut self.stroke) {
+            return;
+        }
+        let Some(r) = self.dirty.take() else { return };
+        let px = extract(&self.scratch, self.w, r);
+        self.record(Patch::Region {
+            layer: self.active,
             r,
-            px: extract(&self.scratch, self.w, r),
-        };
-        self.push_undo(patch);
+            px,
+        });
+    }
+
+    fn record(&mut self, inverse: Patch) {
+        self.push_undo(inverse);
         self.redo.clear();
+    }
+
+    /// Hace un cambio y lo deja en el historial.
+    fn run(&mut self, p: Patch) {
+        self.end_stroke();
+        let inverse = self.apply(p);
+        self.dirty = None;
+        self.record(inverse);
     }
 
     fn push_undo(&mut self, p: Patch) {
@@ -288,18 +449,248 @@ impl Canvas {
         if undoing {
             self.undo_bytes -= p.bytes();
         }
-        let inverse = Patch {
-            r: p.r,
-            px: extract(&self.px, self.w, p.r),
-        };
-        blit(&mut self.px, self.w, p.r, &p.px);
-        self.mark(p.r);
+        let inverse = self.apply(p);
         self.dirty = None; // deshacer no es un trazo
         if undoing {
             self.redo.push(inverse);
         } else {
             self.push_undo(inverse);
         }
+    }
+
+    fn apply(&mut self, p: Patch) -> Patch {
+        match p {
+            Patch::Region { layer, r, px } => {
+                self.select_layer(layer);
+                let old = extract(&self.px, self.w, r);
+                blit(&mut self.px, self.w, r, &px);
+                self.mark(r);
+                Patch::Region { layer, r, px: old }
+            }
+            Patch::Whole {
+                size,
+                active,
+                layers,
+            } => {
+                let old = (self.w, self.h);
+                (self.w, self.h) = size;
+                self.edit_layers(|all, now| Patch::Whole {
+                    size: old,
+                    active: std::mem::replace(now, active),
+                    layers: std::mem::replace(all, layers),
+                })
+            }
+            Patch::Insert(at, layer) => self.edit_layers(|all, now| {
+                all.insert(at, layer);
+                *now = at;
+                Patch::Remove(at)
+            }),
+            Patch::Remove(at) => self.edit_layers(|all, now| {
+                let layer = all.remove(at);
+                *now = at.saturating_sub(1);
+                Patch::Insert(at, layer)
+            }),
+            Patch::Swap(a, b) => self.edit_layers(|all, now| {
+                all.swap(a, b);
+                *now = match *now {
+                    n if n == a => b,
+                    n if n == b => a,
+                    n => n,
+                };
+                Patch::Swap(a, b)
+            }),
+            Patch::Meta {
+                layer,
+                name,
+                visible,
+                opacity,
+            } => self.edit_layers(|all, _| {
+                let l = &mut all[layer];
+                Patch::Meta {
+                    layer,
+                    name: std::mem::replace(&mut l.name, name),
+                    visible: std::mem::replace(&mut l.visible, visible),
+                    opacity: std::mem::replace(&mut l.opacity, opacity),
+                }
+            }),
+            Patch::Group(all) => {
+                Patch::Group(all.into_iter().rev().map(|p| self.apply(p)).collect())
+            }
+        }
+    }
+
+    /// Presta la lista con los píxeles de la activa en su lugar, y después saca
+    /// los de la que haya quedado activa.
+    fn edit_layers<T>(&mut self, f: impl FnOnce(&mut Vec<Layer>, &mut usize) -> T) -> T {
+        self.layers[self.active].px = std::mem::take(&mut self.px);
+        let out = f(&mut self.layers, &mut self.active);
+        self.px = std::mem::take(&mut self.layers[self.active].px);
+        self.mark_all();
+        self.touch();
+        out
+    }
+
+    // ---- capas ----
+
+    pub fn layers(&self) -> &[Layer] {
+        &self.layers
+    }
+
+    pub fn active(&self) -> usize {
+        self.active
+    }
+
+    pub fn active_layer(&self) -> &Layer {
+        &self.layers[self.active]
+    }
+
+    /// Una copia de las capas con sus píxeles, incluida la activa.
+    pub fn layers_copy(&self) -> Vec<Layer> {
+        let mut all = self.layers.clone();
+        all[self.active].px = self.px.clone();
+        all
+    }
+
+    /// Elegir capa no es un cambio: no ensucia el archivo ni se deshace.
+    pub fn select_layer(&mut self, i: usize) {
+        if i == self.active || i >= self.layers.len() {
+            return;
+        }
+        self.end_stroke();
+        self.layers[self.active].px = std::mem::take(&mut self.px);
+        self.px = std::mem::take(&mut self.layers[i].px);
+        self.active = i;
+    }
+
+    /// Agrega una capa vacía encima de la activa.
+    pub fn add_layer(&mut self, name: String) {
+        let px = vec![Color32::TRANSPARENT; self.w * self.h];
+        self.run(Patch::Insert(self.active + 1, Layer::new(name, false, px)));
+    }
+
+    pub fn duplicate_layer(&mut self, name: String) {
+        let mut copy = self.active_layer().with(self.px.clone());
+        copy.name = name;
+        self.run(Patch::Insert(self.active + 1, copy));
+    }
+
+    pub fn remove_layer(&mut self) {
+        if self.layers.len() > 1 {
+            self.run(Patch::Remove(self.active));
+        }
+    }
+
+    /// Cambia la capa activa de lugar con la de arriba o la de abajo.
+    pub fn move_layer(&mut self, up: bool) {
+        let to = if up {
+            self.active + 1
+        } else {
+            self.active.wrapping_sub(1)
+        };
+        if to < self.layers.len() {
+            self.run(Patch::Swap(self.active, to));
+        }
+    }
+
+    pub fn can_merge_down(&self) -> bool {
+        self.active > 0 && self.layers[self.active].visible && self.layers[self.active - 1].visible
+    }
+
+    /// Funde la capa activa con la de abajo, tal como se ven.
+    pub fn merge_down(&mut self) {
+        if !self.can_merge_down() {
+            return;
+        }
+        self.end_stroke();
+        let low = self.active - 1;
+        let (a, b) = (&self.layers[self.active], &self.layers[low]);
+        let px = b.px.iter().zip(&self.px);
+        let px = px
+            .map(|(d, s)| over(fade(*d, b.opacity), fade(*s, a.opacity)))
+            .collect();
+        self.run(Patch::Group(vec![
+            Patch::Remove(self.active),
+            Patch::Meta {
+                layer: low,
+                name: b.name.clone(),
+                visible: true,
+                opacity: 100,
+            },
+            Patch::Region {
+                layer: low,
+                r: Rect::new(0, 0, self.w, self.h),
+                px,
+            },
+        ]));
+    }
+
+    pub fn set_layer(&mut self, layer: usize, name: String, visible: bool, opacity: u8) {
+        let l = &self.layers[layer];
+        if (&l.name, l.visible, l.opacity) == (&name, visible, opacity) {
+            return;
+        }
+        // Arrastrar la opacidad o escribir el nombre es un solo paso, no uno por
+        // cada valor intermedio.
+        let same = self.redo.is_empty()
+            && visible == l.visible
+            && matches!(self.undo.last(), Some(Patch::Meta { layer: i, visible: v, .. })
+                if *i == layer && *v == visible);
+        let p = Patch::Meta {
+            layer,
+            name,
+            visible,
+            opacity,
+        };
+        if same {
+            self.apply(p);
+        } else {
+            self.run(p);
+        }
+    }
+
+    // ---- lo que se ve ----
+
+    /// Lo que deja borrar en la capa activa: `bg` en el fondo, nada en el resto.
+    pub fn hole(&self, bg: Color32) -> Color32 {
+        if self.active_layer().solid {
+            bg
+        } else {
+            Color32::TRANSPARENT
+        }
+    }
+
+    /// Todas las capas visibles, compuestas.
+    pub fn composite(&self, r: Rect) -> Vec<Color32> {
+        if let [l] = &self.layers[..] {
+            if l.visible && l.opacity >= 100 {
+                return extract(&self.px, self.w, r);
+            }
+        }
+        let mut out = vec![Color32::TRANSPARENT; r.area()];
+        for (i, l) in self.layers.iter().enumerate().filter(|(_, l)| l.visible) {
+            let px = if i == self.active { &self.px } else { &l.px };
+            for (row, out) in out.chunks_exact_mut(r.w).enumerate() {
+                let a = (r.y + row) * self.w + r.x;
+                for (d, s) in out.iter_mut().zip(&px[a..a + r.w]) {
+                    *d = over(*d, fade(*s, l.opacity));
+                }
+            }
+        }
+        out
+    }
+
+    pub fn flatten(&self) -> Vec<Color32> {
+        self.composite(Rect::new(0, 0, self.w, self.h))
+    }
+
+    /// El color que se ve en un punto, para el cuentagotas.
+    pub fn visible_color(&self, x: i32, y: i32) -> Option<Color32> {
+        self.geti(x, y)?;
+        let c = self.composite(Rect::new(x as usize, y as usize, 1, 1))[0];
+        (c.a() > 0).then(|| {
+            let [r, g, b, _] = c.to_srgba_unmultiplied();
+            Color32::from_rgb(r, g, b)
+        })
     }
 
     /// Relleno por líneas de barrido, 4 vecinos, tolerancia cero — como Paint.
@@ -388,19 +779,18 @@ impl Canvas {
         extract(&self.px, self.w, r)
     }
 
-    pub fn put_region(&mut self, r: Rect, src: &[Color32]) {
-        blit_clipped(&mut self.px, self.w, self.h, r, src);
-        self.mark(clip(r, self.w, self.h));
-    }
-
-    /// Igual que `put_region` pero saltea los píxeles que coinciden con `key`.
-    /// Es la "selección transparente" de Paint: sólo composición, nunca alfa.
-    pub fn put_region_keyed(&mut self, r: Rect, src: &[Color32], key: Color32) {
+    /// Baja `src` encima de la capa. Los huecos (`TRANSPARENT`: lo de afuera de un
+    /// lazo) no tapan nada, y los píxeles iguales a `key` se saltean: es la
+    /// "selección transparente" de Paint.
+    pub fn put_region(&mut self, r: Rect, src: &[Color32], key: Option<Color32>) {
         for (row, y) in (r.y as i32..r.y as i32 + r.h as i32).enumerate() {
             for (col, x) in (r.x as i32..r.x as i32 + r.w as i32).enumerate() {
                 let c = src[row * r.w + col];
-                if c != key {
-                    self.set(x, y, c);
+                if c == Color32::TRANSPARENT || Some(c) == key {
+                    continue;
+                }
+                if let Some(d) = self.geti(x, y) {
+                    self.set(x, y, over(d, c));
                 }
             }
         }
@@ -422,28 +812,45 @@ impl Canvas {
         for y in r.y..r.y + r.h {
             for x in r.x..r.x + r.w {
                 let c = self.px[y * self.w + x];
-                self.px[y * self.w + x] = Color32::from_rgb(255 - c.r(), 255 - c.g(), 255 - c.b());
+                self.px[y * self.w + x] = invert(c);
             }
         }
         self.mark(r);
     }
 
-    // ---- operaciones sobre todo el lienzo ----
-    // Cambian `w`/`h`, así que se registran con `snapshot_all` y no con trazos.
+    // ---- operaciones sobre todo el dibujo ----
+    // Valen para todas las capas y se registran enteras, no con trazos.
 
-    fn snapshot_all(&mut self) {
-        let r = Rect {
-            x: 0,
-            y: 0,
-            w: self.w,
-            h: self.h,
-        };
-        let patch = Patch {
-            r,
-            px: self.px.clone(),
-        };
-        self.push_undo(patch);
-        self.redo.clear();
+    /// Rehace cada capa con `f(píxeles, relleno)` y deja el dibujo de `w` × `h`.
+    /// El relleno es `bg` en el fondo y transparente en las demás.
+    fn transform(
+        &mut self,
+        (w, h): (usize, usize),
+        bg: Color32,
+        f: impl Fn(&[Color32], Color32) -> Vec<Color32>,
+    ) {
+        self.end_stroke();
+        let layers = self
+            .layers
+            .iter()
+            .enumerate()
+            .map(|(i, l)| {
+                let px = if i == self.active { &self.px } else { &l.px };
+                let fill = if l.solid { bg } else { Color32::TRANSPARENT };
+                l.with(f(px, fill))
+            })
+            .collect();
+        self.run(Patch::Whole {
+            size: (w, h),
+            active: self.active,
+            layers,
+        });
+    }
+
+    /// Se queda sólo con `r`, que tiene que caber en el lienzo.
+    pub fn crop(&mut self, r: Rect) {
+        let w = self.w;
+        self.transform((r.w, r.h), Color32::WHITE, |px, _| extract(px, w, r));
     }
 
     /// Cambia el tamaño del lienzo sin escalar la imagen (recorta o agranda).
@@ -452,21 +859,15 @@ impl Canvas {
         if w == 0 || h == 0 || (w == self.w && h == self.h) {
             return;
         }
-        // El historial no puede representar un cambio de tamaño con un patch,
-        // así que acá se corta: es el único caso donde se limpia.
-        self.reset_history();
-
-        let mut out = vec![bg; w * h];
-        let cw = w.min(self.w);
-        let ch = h.min(self.h);
-        for y in 0..ch {
-            out[y * w..y * w + cw].copy_from_slice(&self.px[y * self.w..y * self.w + cw]);
-        }
-        self.px = out;
-        self.w = w;
-        self.h = h;
-        self.mark_all();
-        self.dirty_file = true;
+        let ow = self.w;
+        let (cw, ch) = (w.min(self.w), h.min(self.h));
+        self.transform((w, h), bg, |px, fill| {
+            let mut out = vec![fill; w * h];
+            for y in 0..ch {
+                out[y * w..y * w + cw].copy_from_slice(&px[y * ow..y * ow + cw]);
+            }
+            out
+        });
     }
 
     /// Escala la imagen (esto sí es "Cambiar tamaño" de Paint). Vecino más
@@ -477,42 +878,33 @@ impl Canvas {
         if w == 0 || h == 0 || (w == self.w && h == self.h) {
             return;
         }
-        self.reset_history();
-
-        let mut out = vec![Color32::WHITE; w * h];
-        for y in 0..h {
-            let sy = y * self.h / h;
-            for x in 0..w {
-                let sx = x * self.w / w;
-                out[y * w + x] = self.px[sy * self.w + sx];
+        let (ow, oh) = (self.w, self.h);
+        self.transform((w, h), Color32::WHITE, |px, fill| {
+            let mut out = vec![fill; w * h];
+            for y in 0..h {
+                let sy = y * oh / h;
+                for x in 0..w {
+                    out[y * w + x] = px[sy * ow + x * ow / w];
+                }
             }
-        }
-        self.px = out;
-        self.w = w;
-        self.h = h;
-        self.mark_all();
-        self.dirty_file = true;
+            out
+        });
     }
 
     pub fn flip_horizontal(&mut self) {
-        self.snapshot_all();
-        for y in 0..self.h {
-            self.px[y * self.w..(y + 1) * self.w].reverse();
-        }
-        self.mark_all();
-        self.dirty_file = true;
+        let w = self.w;
+        self.transform((w, self.h), Color32::WHITE, |px, _| {
+            let mut out = px.to_vec();
+            out.chunks_exact_mut(w).for_each(<[_]>::reverse);
+            out
+        });
     }
 
     pub fn flip_vertical(&mut self) {
-        self.snapshot_all();
-        let (w, h) = (self.w, self.h);
-        for y in 0..h / 2 {
-            for x in 0..w {
-                self.px.swap(y * w + x, (h - 1 - y) * w + x);
-            }
-        }
-        self.mark_all();
-        self.dirty_file = true;
+        let w = self.w;
+        self.transform((w, self.h), Color32::WHITE, |px, _| {
+            px.rchunks_exact(w).flatten().copied().collect()
+        });
     }
 
     /// `quarters` en sentido horario: 1 = 90°, 2 = 180°, 3 = 270°.
@@ -521,27 +913,22 @@ impl Canvas {
         if q == 0 {
             return;
         }
-        self.reset_history();
-
         let (w, h) = (self.w, self.h);
         let (nw, nh) = if q == 2 { (w, h) } else { (h, w) };
-        let mut out = vec![Color32::WHITE; nw * nh];
-        for y in 0..h {
-            for x in 0..w {
-                let c = self.px[y * w + x];
-                let (dx, dy) = match q {
-                    1 => (h - 1 - y, x),
-                    2 => (w - 1 - x, h - 1 - y),
-                    _ => (y, w - 1 - x),
-                };
-                out[dy * nw + dx] = c;
+        self.transform((nw, nh), Color32::WHITE, |px, fill| {
+            let mut out = vec![fill; nw * nh];
+            for y in 0..h {
+                for x in 0..w {
+                    let (dx, dy) = match q {
+                        1 => (h - 1 - y, x),
+                        2 => (w - 1 - x, h - 1 - y),
+                        _ => (y, w - 1 - x),
+                    };
+                    out[dy * nw + dx] = px[y * w + x];
+                }
             }
-        }
-        self.px = out;
-        self.w = nw;
-        self.h = nh;
-        self.mark_all();
-        self.dirty_file = true;
+            out
+        });
     }
 
     /// Sesga la imagen en grados. Agranda el lienzo para contener el
@@ -552,44 +939,49 @@ impl Canvas {
         if tx == 0.0 && ty == 0.0 {
             return;
         }
-        self.reset_history();
-
-        let (w, h) = (self.w as f32, self.h as f32);
-        let nw = (w + (tx * h).abs()).ceil() as usize;
-        let nh = (h + (ty * w).abs()).ceil() as usize;
-        let ox = if tx < 0.0 { (tx * h).abs() } else { 0.0 };
-        let oy = if ty < 0.0 { (ty * w).abs() } else { 0.0 };
-
-        let mut out = vec![bg; nw * nh];
-        for dy in 0..nh {
-            for dx in 0..nw {
-                // Transformada inversa: de destino a origen.
-                let fx = dx as f32 - ox;
-                let fy = dy as f32 - oy;
-                let sy = fy - ty * fx;
-                let sx = fx - tx * sy;
-                if sx >= 0.0 && sy >= 0.0 && (sx as usize) < self.w && (sy as usize) < self.h {
-                    out[dy * nw + dx] = self.px[sy as usize * self.w + sx as usize];
+        let (w, h) = (self.w, self.h);
+        let (x0, y0, nw, nh) = skew_box(w, h, tx, ty);
+        self.transform((nw, nh), bg, |px, fill| {
+            let mut out = vec![fill; nw * nh];
+            for dy in 0..nh {
+                for dx in 0..nw {
+                    // Transformada inversa: de destino a origen.
+                    let fx = dx as f32 + x0;
+                    let fy = dy as f32 + y0;
+                    let sy = fy - ty * fx;
+                    let sx = fx - tx * sy;
+                    if sx >= 0.0 && sy >= 0.0 && (sx as usize) < w && (sy as usize) < h {
+                        out[dy * nw + dx] = px[sy as usize * w + sx as usize];
+                    }
                 }
             }
-        }
-        self.px = out;
-        self.w = nw;
-        self.h = nh;
-        self.mark_all();
-        self.dirty_file = true;
+            out
+        });
     }
 
     /// Reemplaza todo el contenido (abrir un archivo).
     pub fn load(&mut self, w: usize, h: usize, px: Vec<Color32>) {
-        debug_assert_eq!(px.len(), w * h);
+        let solid = px.iter().all(|c| c.a() == 255);
+        self.load_layers(w, h, vec![Layer::new(String::new(), solid, px)], 0);
+    }
+
+    pub fn load_layers(&mut self, w: usize, h: usize, layers: Vec<Layer>, active: usize) {
+        debug_assert!(layers.iter().all(|l| l.px.len() == w * h));
         self.reset_history();
-        self.px = px;
-        self.w = w;
-        self.h = h;
+        (self.w, self.h) = (w, h);
+        self.layers = layers;
+        self.active = active;
+        self.px = std::mem::take(&mut self.layers[active].px);
         self.mark_all();
+        self.touch();
         self.dirty_file = false;
     }
+}
+
+/// El negativo, sin tocar la transparencia.
+pub fn invert(c: Color32) -> Color32 {
+    let a = c.a();
+    Color32::from_rgba_premultiplied(a - c.r(), a - c.g(), a - c.b(), a)
 }
 
 fn clip(r: Rect, w: usize, h: usize) -> Rect {
@@ -616,23 +1008,6 @@ fn blit(dst: &mut [Color32], stride: usize, r: Rect, src: &[Color32]) {
     for (row, y) in (r.y..r.y + r.h).enumerate() {
         let a = y * stride + r.x;
         dst[a..a + r.w].copy_from_slice(&src[row * r.w..(row + 1) * r.w]);
-    }
-}
-
-/// Como `blit` pero tolera que `r` se salga del lienzo (pegar cerca del borde).
-fn blit_clipped(dst: &mut [Color32], stride: usize, h: usize, r: Rect, src: &[Color32]) {
-    for row in 0..r.h {
-        let y = r.y + row;
-        if y >= h {
-            break;
-        }
-        for col in 0..r.w {
-            let x = r.x + col;
-            if x >= stride {
-                break;
-            }
-            dst[y * stride + x] = src[row * r.w + col];
-        }
     }
 }
 
@@ -773,5 +1148,145 @@ mod tests {
             &original[..],
             "voltear vertical no es su propio inverso"
         );
+    }
+
+    #[test]
+    fn cambiar_el_tamano_se_deshace_y_se_rehace() {
+        let mut c = Canvas::new(7, 3);
+        c.begin_stroke();
+        c.set(6, 2, Color32::RED);
+        c.end_stroke();
+        let original = c.pixels().to_vec();
+
+        c.rotate(1);
+        let girado = c.pixels().to_vec();
+        c.resize_canvas(2, 2, Color32::WHITE);
+        c.scale(5, 4);
+        c.skew(30.0, 0.0, Color32::WHITE);
+
+        for _ in 0..3 {
+            c.undo();
+        }
+        assert_eq!((c.w, c.h), (3, 7));
+        assert_eq!(c.pixels(), &girado[..]);
+        c.undo();
+        assert_eq!((c.w, c.h), (7, 3));
+        assert_eq!(c.pixels(), &original[..]);
+        c.undo();
+        assert!(c.pixels().iter().all(|p| *p == Color32::WHITE));
+        c.redo();
+        c.redo();
+        assert_eq!(c.pixels(), &girado[..], "rehacer el giro no fue exacto");
+        assert_eq!(c.undo_bytes(), 4 + 7 * 3 * 4);
+    }
+
+    #[test]
+    fn sesgar_en_los_dos_ejes_no_recorta() {
+        for (x, y) in [(45.0, 45.0), (-45.0, 45.0), (45.0, -45.0), (-30.0, -30.0)] {
+            let mut c = Canvas::new(40, 40);
+            c.clear_region(Rect::new(0, 0, 40, 40), Color32::RED);
+            c.skew(x, y, Color32::WHITE);
+            assert_eq!((c.w, c.h), skewed_size(40, 40, x, y));
+            let n = c.pixels().iter().filter(|p| **p == Color32::RED).count();
+            assert!(n > 1520, "{x}/{y}: quedaron {n} de 1600 píxeles");
+        }
+    }
+
+    #[test]
+    fn un_lienzo_desmedido_no_entra() {
+        assert!(fits(8000, 8000, 16384));
+        assert!(!fits(16385, 1, 16384), "supera la textura");
+        assert!(!fits(16384, 16384, 16384), "supera la memoria");
+        let (w, h) = skewed_size(1152, 648, 89.0, 89.0);
+        assert!(!fits(w, h, 16384));
+    }
+
+    fn con_capas() -> Canvas {
+        let mut c = Canvas::new(4, 4);
+        c.add_layer("a".into());
+        c.begin_stroke();
+        c.set(1, 1, Color32::RED);
+        c.end_stroke();
+        c
+    }
+
+    #[test]
+    fn las_capas_se_componen_y_el_fondo_oculto_deja_transparente() {
+        let mut c = con_capas();
+        assert_eq!(c.flatten()[5], Color32::RED);
+        assert_eq!(c.flatten()[0], Color32::WHITE);
+        assert_eq!(c.hole(Color32::BLUE), Color32::TRANSPARENT);
+
+        c.set_layer(1, "a".into(), true, 50);
+        assert_eq!(c.flatten()[5], Color32::from_rgb(255, 127, 127));
+
+        c.set_layer(0, String::new(), false, 100);
+        assert_eq!(c.flatten()[0], Color32::TRANSPARENT);
+        assert_eq!(c.visible_color(0, 0), None);
+        assert_eq!(c.visible_color(1, 1), Some(Color32::RED));
+        c.select_layer(0);
+        assert_eq!(c.hole(Color32::BLUE), Color32::BLUE);
+    }
+
+    /// Cada operación con capas se deshace y se rehace entera.
+    #[test]
+    fn todo_lo_de_capas_se_deshace_y_se_rehace() {
+        type Op = (&'static str, fn(&mut Canvas));
+        let ops: [Op; 14] = [
+            ("agregar", |c| c.add_layer("b".into())),
+            ("duplicar", |c| c.duplicate_layer("b".into())),
+            ("quitar", |c| c.remove_layer()),
+            ("quitar el fondo", |c| {
+                c.select_layer(0);
+                c.remove_layer();
+            }),
+            ("bajar", |c| c.move_layer(false)),
+            ("fundir", |c| c.merge_down()),
+            ("ocultar", |c| c.set_layer(0, "z".into(), false, 30)),
+            ("tamaño", |c| c.resize_canvas(6, 2, Color32::BLUE)),
+            ("escalar", |c| c.scale(8, 6)),
+            ("girar", |c| c.rotate(1)),
+            ("reflejar", |c| c.flip_horizontal()),
+            ("voltear", |c| c.flip_vertical()),
+            ("sesgar", |c| c.skew(30.0, 0.0, Color32::BLUE)),
+            ("recortar", |c| c.crop(Rect::new(1, 1, 2, 2))),
+        ];
+        for (nombre, op) in ops {
+            let mut c = con_capas();
+            let foto = |c: &Canvas| (c.w, c.h, c.layers_copy());
+            let antes = foto(&c);
+            op(&mut c);
+            let despues = foto(&c);
+            assert_ne!(antes, despues, "{nombre} no hizo nada");
+            c.undo();
+            assert_eq!(foto(&c), antes, "deshacer {nombre}");
+            c.redo();
+            assert_eq!(foto(&c), despues, "rehacer {nombre}");
+            c.undo();
+            c.undo();
+            assert_eq!(c.flatten(), vec![Color32::WHITE; 16], "{nombre}");
+            c.undo();
+            assert_eq!((c.layers().len(), c.undo_len()), (1, 0), "{nombre}");
+            assert_eq!(c.undo_bytes(), 0, "{nombre}: cuenta de memoria");
+        }
+    }
+
+    #[test]
+    fn fundir_no_cambia_lo_que_se_ve() {
+        let mut c = con_capas();
+        c.set_layer(1, "a".into(), true, 40);
+        let antes = c.flatten();
+        c.merge_down();
+        assert_eq!(c.layers().len(), 1);
+        assert_eq!(c.flatten(), antes);
+    }
+
+    #[test]
+    fn deshacer_un_trazo_vuelve_a_su_capa() {
+        let mut c = con_capas();
+        c.select_layer(0);
+        c.undo();
+        assert_eq!(c.active(), 1);
+        assert_eq!(c.flatten(), vec![Color32::WHITE; 16]);
     }
 }

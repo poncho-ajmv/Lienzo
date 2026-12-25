@@ -109,6 +109,29 @@ mod tests {
         }
     }
 
+    /// Toda cadena que el código manda a traducir tiene que estar en las nueve
+    /// tablas: si falta, el idioma queda mezclado sin que nada avise.
+    #[test]
+    fn ninguna_cadena_quedo_sin_traducir() {
+        let fuentes = concat!(
+            include_str!("main.rs"),
+            include_str!("ui.rs"),
+            include_str!("doc.rs")
+        );
+        let usadas: Vec<&str> = [r#"lang::t(""#, r#"self.fail(""#]
+            .iter()
+            .flat_map(|inicio| fuentes.split(inicio).skip(1))
+            .filter_map(|resto| resto.split('"').next())
+            .collect();
+        assert!(usadas.len() > 100, "no encontró las llamadas");
+        for (i, (code, _)) in LANGS.iter().enumerate().skip(1) {
+            for k in &usadas {
+                let k = k.replace("\\n", "\n");
+                assert!(parsed()[i].contains_key(&k), "{code}: falta «{k}»");
+            }
+        }
+    }
+
     #[test]
     fn lo_que_falta_cae_al_original() {
         set(1);

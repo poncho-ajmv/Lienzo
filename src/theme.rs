@@ -260,6 +260,8 @@ impl Theme {
         // del mismo color y `text_dim` no aparecería nunca.
         v.window_stroke = egui::Stroke::new(1.0, Color32::from(self.border));
         v.selection.bg_fill = self.accent_soft.into();
+        // El riel es del color del panel y no se veía cuánto falta ni cuánto va.
+        v.slider_trailing_fill = true;
         v.selection.stroke = egui::Stroke::new(1.0, Color32::from(self.accent));
         v.hyperlink_color = self.accent.into();
 
@@ -475,8 +477,11 @@ pub fn load_all() -> Vec<Theme> {
         })
         .collect();
 
-    if let Ok(dir) = std::fs::read_dir("themes") {
-        for entry in dir.flatten() {
+    // La carpeta de datos sirve para la app instalada, que arranca desde
+    // cualquier lado; `themes/` a secas, para el portable y para desarrollar.
+    let user = eframe::storage_dir("Lienzo").map(|d| d.join("themes"));
+    for dir in user.into_iter().chain([std::path::PathBuf::from("themes")]) {
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
             let path = entry.path();
             if path.extension().and_then(|e| e.to_str()) != Some("json") {
                 continue;

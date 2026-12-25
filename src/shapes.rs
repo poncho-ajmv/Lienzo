@@ -1054,6 +1054,7 @@ impl Brush {
 }
 
 /// Generador pseudoaleatorio xorshift. Cinco líneas en vez de una dependencia.
+#[derive(Clone)]
 pub struct Rng(u32);
 
 /// Hace falta para `std::mem::take`, que es como se saca el generador de `Doc`

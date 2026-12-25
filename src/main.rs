@@ -10,6 +10,7 @@
 mod canvas;
 mod doc;
 mod lang;
+mod project;
 mod shapes;
 mod text;
 mod theme;
@@ -18,6 +19,9 @@ mod ui;
 use doc::{Doc, Tool};
 use ecolor::Color32;
 use egui::{vec2, Pos2, Sense};
+use image::metadata::Orientation;
+use image::ImageDecoder;
+use std::path::Path;
 use text::TextBox;
 use theme::Theme;
 use ui::{Cmd, Ico, Icon, Tab, UiIn};
@@ -88,8 +92,15 @@ fn system_paste_keys_down() -> bool {
     false
 }
 
-fn is_system_paste_pressed(focused: bool, keys_down: bool, keys_were_down: bool) -> bool {
-    focused && keys_down && !keys_were_down
+/// `refocused`: la ventana acaba de recuperar el foco, así que la pulsación que
+/// recuerda Windows pudo ser para otra aplicación.
+fn is_system_paste_pressed(
+    focused: bool,
+    refocused: bool,
+    keys_down: bool,
+    keys_were_down: bool,
+) -> bool {
+    focused && !refocused && keys_down && !keys_were_down
 }
 
 /// Cursor que representa los ejes que modifica cada tirador del lienzo.
@@ -240,12 +251,168 @@ const BASIC_COLORS: [[u8; 3]; 48] = [
     [0xff, 0xff, 0xff],
 ];
 
-/// El lienzo es opaco: al importar RGBA se compone sobre blanco, no se revelan
-/// los canales RGB invisibles que pueda guardar un PNG transparente.
+/// Un color con alfa, compuesto sobre blanco.
 fn opaque_rgba(p: &[u8]) -> Color32 {
     let a = p[3] as u16;
     let mix = |c: u8| ((c as u16 * a + 255 * (255 - a) + 127) / 255) as u8;
     Color32::from_rgb(mix(p[0]), mix(p[1]), mix(p[2]))
+}
+
+/// Los formatos que se abren y se guardan. La primera extensión de cada uno es
+/// la que propone el diálogo.
+const FORMATS: [(&str, &[&str]); 9] = [
+    ("PNG", &["png"]),
+    ("JPEG", &["jpg", "jpeg", "jfif"]),
+    ("WebP", &["webp"]),
+    ("Mapa de bits", &["bmp"]),
+    ("GIF", &["gif"]),
+    ("TIFF", &["tif", "tiff"]),
+    ("ICO", &["ico"]),
+    ("TGA", &["tga"]),
+    ("PPM", &["ppm"]),
+];
+
+fn open_dialog() -> rfd::FileDialog {
+    let all: Vec<&str> = FORMATS.iter().flat_map(|f| f.1).copied().collect();
+    rfd::FileDialog::new().add_filter(lang::t("Imágenes"), &all)
+}
+
+/// Con `layers` ofrece también el formato que las conserva, y primero si hay más
+/// de una: el diálogo arranca con el primer filtro.
+fn save_dialog(stem: &str, layers: usize) -> Option<std::path::PathBuf> {
+    let project = [("Lienzo", &[project::EXTENSION][..])];
+    let formats: Vec<_> = match layers {
+        0 => FORMATS.to_vec(),
+        1 => FORMATS.into_iter().chain(project).collect(),
+        _ => project.into_iter().chain(FORMATS).collect(),
+    };
+    let mut dialog = rfd::FileDialog::new().set_file_name(format!("{stem}.{}", formats[0].1[0]));
+    for (name, extensions) in formats {
+        dialog = dialog.add_filter(lang::t(name), extensions);
+    }
+    dialog.save_file().map(with_extension)
+}
+
+/// Un nombre sin una extensión conocida se guarda como PNG. Si ese archivo ya
+/// existe queda como estaba y falla al guardar: el diálogo no preguntó por él.
+fn with_extension(path: std::path::PathBuf) -> std::path::PathBuf {
+    if is_project_name(&path)
+        || image::ImageFormat::from_path(&path).is_ok_and(|f| f.writing_enabled())
+    {
+        return path;
+    }
+    let mut name = path.clone().into_os_string();
+    name.push(".png");
+    let png = std::path::PathBuf::from(name);
+    if png.exists() {
+        path
+    } else {
+        png
+    }
+}
+
+/// Abre una imagen ya derecha: las cámaras guardan el giro como un dato aparte.
+/// El tamaño se comprueba antes de decodificar.
+fn read_image(path: &Path, max_side: usize) -> Result<(usize, usize, Vec<Color32>), String> {
+    let mut decoder = image::ImageReader::open(path)
+        .and_then(|r| r.with_guessed_format())
+        .map_err(|e| e.to_string())?
+        .into_decoder()
+        .map_err(|e| e.to_string())?;
+    let (w, h) = decoder.dimensions();
+    if !canvas::fits(w as usize, h as usize, max_side) {
+        return Err(too_big(w as usize, h as usize));
+    }
+    let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+    let mut img = image::DynamicImage::from_decoder(decoder).map_err(|e| e.to_string())?;
+    img.apply_orientation(orientation);
+    let rgba = img.to_rgba8();
+    let px = project::from_rgba(&rgba);
+    Ok((rgba.width() as usize, rgba.height() as usize, px))
+}
+
+fn too_big(w: usize, h: usize) -> String {
+    format!(
+        "{} ({w} × {h} px)",
+        lang::t("La imagen es demasiado grande")
+    )
+}
+
+/// Guarda una imagen en el formato de su extensión. Los que no tienen
+/// transparencia se componen sobre blanco.
+fn write_image(img: &image::RgbaImage, path: &Path) -> Result<(), String> {
+    use image::ImageFormat as F;
+    let format = F::from_path(path).map_err(|e| e.to_string())?;
+    if format == F::Ico && img.width().max(img.height()) > 256 {
+        return Err(lang::t("El formato ICO admite hasta 256 × 256 px").into());
+    }
+    let alpha = matches!(format, F::Png | F::WebP | F::Tiff | F::Tga | F::Gif)
+        && img.pixels().any(|p| p[3] < 255);
+    write_file(path, |tmp| {
+        // El decodificador de ICO sólo acepta RGBA; el de JPEG, sólo RGB.
+        if alpha || format == F::Ico {
+            return img.save_with_format(tmp, format).map_err(|e| e.to_string());
+        }
+        let img = on_white(img);
+        // La calidad de fábrica, 75, ensucia los bordes de un dibujo.
+        let saved = if format == F::Jpeg {
+            std::fs::File::create(tmp)
+                .map_err(image::ImageError::IoError)
+                .and_then(|file| {
+                    let mut file = std::io::BufWriter::new(file);
+                    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut file, 95)
+                        .encode_image(&img)?;
+                    std::io::Write::flush(&mut file).map_err(image::ImageError::IoError)
+                })
+        } else {
+            img.save_with_format(tmp, format)
+        };
+        saved.map_err(|e| e.to_string())
+    })
+}
+
+fn on_white(img: &image::RgbaImage) -> image::RgbImage {
+    image::RgbImage::from_fn(img.width(), img.height(), |x, y| {
+        let c = opaque_rgba(&img.get_pixel(x, y).0);
+        image::Rgb([c.r(), c.g(), c.b()])
+    })
+}
+
+/// Escribe en un archivo temporal y recién después reemplaza el destino: si algo
+/// falla a mitad de camino, el archivo anterior sigue intacto.
+fn write_file(path: &Path, write: impl FnOnce(&Path) -> Result<(), String>) -> Result<(), String> {
+    // Un enlace simbólico se conserva: se reemplaza el archivo al que apunta.
+    let dest = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if dest.exists() {
+        // `rename` podría pisar un archivo de sólo lectura; abrirlo lo impide.
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&dest)
+            .map_err(|e| e.to_string())?;
+    }
+    let mut name = std::ffi::OsString::from(".");
+    name.push(dest.file_name().unwrap_or_default());
+    name.push(format!(".{}.tmp", std::process::id()));
+    let tmp = dest.with_file_name(name);
+
+    let result = write(&tmp).and_then(|()| {
+        if let Ok(meta) = std::fs::metadata(&dest) {
+            std::fs::set_permissions(&tmp, meta.permissions()).map_err(|e| e.to_string())?;
+        }
+        let file = std::fs::OpenOptions::new().write(true).open(&tmp);
+        file.and_then(|f| f.sync_all())
+            .and_then(|()| std::fs::rename(&tmp, &dest))
+            .map_err(|e| e.to_string())
+    });
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
+fn is_project_name(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case(project::EXTENSION))
 }
 
 /// Una muestra de color. `None` es un hueco libre de los personalizados: va
@@ -343,7 +510,76 @@ fn main() -> eframe::Result {
         persist_window: false,
         ..Default::default()
     };
-    eframe::run_native("Lienzo", options, Box::new(|cc| Ok(Box::new(App::new(cc)))))
+    let start = |cc: &eframe::CreationContext<'_>| {
+        let mut app = App::new(cc);
+        app.startup = std::env::args_os().nth(1).map(Into::into);
+        app.recovery = recovery_dir().map(project::Recovery::new);
+        // Si vino a abrir un archivo, lo pendiente se ofrece la próxima vez.
+        if app.startup.is_none() {
+            app.found = app.recovery.as_mut().and_then(|r| r.adopt());
+        }
+        app
+    };
+    eframe::run_native(
+        "Lienzo",
+        options,
+        Box::new(move |cc| Ok(Box::new(start(cc)))),
+    )
+}
+
+fn recovery_dir() -> Option<std::path::PathBuf> {
+    eframe::storage_dir("Lienzo").map(|d| d.join("recovery"))
+}
+
+fn file_label(path: Option<&Path>) -> String {
+    path.and_then(|p| p.file_name())
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| lang::t("Sin título").into())
+}
+
+/// El fondo no lleva nombre propio: así cambia con el idioma.
+fn layer_label(name: &str) -> &str {
+    if name.is_empty() {
+        lang::t("Fondo")
+    } else {
+        name
+    }
+}
+
+/// Una pregunta con tres respuestas, que bloquea lo demás. Cerrarla es elegir la
+/// última.
+fn question(
+    ctx: &egui::Context,
+    theme: &Theme,
+    title: &str,
+    text: &str,
+    [a, b, c]: [&str; 3],
+) -> Option<usize> {
+    const W: f32 = 360.0;
+    let mut choice = None;
+    egui::Modal::new(egui::Id::new(title))
+        .frame(ui::dialog_frame(theme))
+        .show(ctx, |ui| {
+            ui.set_width(W);
+            if ui::dialog_header(ui, theme, W, title) {
+                choice = Some(2);
+            }
+            ui.add_space(18.0);
+            ui.horizontal(|ui| {
+                ui.add_space(16.0);
+                ui.vertical(|ui| {
+                    ui.set_width(W - 32.0);
+                    ui.label(text);
+                });
+                ui.add_space(16.0);
+            });
+            ui.add_space(18.0);
+            let buttons = [(a, true), (b, false), (c, false)];
+            if let Some(i) = ui::dialog_footer_buttons(ui, theme, W, &buttons) {
+                choice = Some(i);
+            }
+        });
+    choice
 }
 
 #[derive(Default)]
@@ -424,6 +660,7 @@ struct App {
     /// rectángulos sucios: una subida completa asigna una textura de GPU nueva
     /// en cada llamada, que a 60 fps es medio giga por segundo de basura.
     tex: Option<egui::TextureHandle>,
+    checker: Option<egui::TextureHandle>,
     /// Textura aparte para la selección flotante, que ya no está en el lienzo.
     sel_tex: Option<egui::TextureHandle>,
     sel_dirty: bool,
@@ -442,6 +679,7 @@ struct App {
     show_rulers: bool,
     show_status: bool,
     show_thumbnail: bool,
+    show_layers: bool,
     tab: Tab,
     fullscreen: bool,
     /// Vista de concentración: deja solamente el área de trabajo sin cambiar el
@@ -493,9 +731,21 @@ struct App {
     /// Cuál de los dos colores recibe lo que se elija en la paleta.
     picking_c1: bool,
     pending_action: Option<PendingAction>,
+    /// El archivo que se pidió abrir al arrancar.
+    startup: Option<std::path::PathBuf>,
+    /// Sin esto —en las pruebas— no se guardan copias.
+    recovery: Option<project::Recovery>,
+    /// Un dibujo por recuperar, mientras se decide.
+    found: Option<std::path::PathBuf>,
+    /// Ya se eligió guardar en `path`, aunque ese formato una las capas.
+    flat_ok: bool,
     allow_close: bool,
     paste_keys_down: bool,
+    /// El último mensaje para el usuario.
     status: String,
+    /// Coordenadas del puntero, o el tamaño mientras se arrastra un tirador.
+    /// Aparte de `status`: cambian en cada frame y taparían los errores.
+    position: String,
 }
 
 impl App {
@@ -517,6 +767,7 @@ impl App {
             themes,
             theme_idx: 0,
             tex: None,
+            checker: None,
             sel_tex: None,
             sel_dirty: false,
             drawing: false,
@@ -535,6 +786,7 @@ impl App {
             show_rulers: false,
             show_status: true,
             show_thumbnail: false,
+            show_layers: false,
             tab: Tab::Home,
             fullscreen: false,
             canvas_only: false,
@@ -561,9 +813,14 @@ impl App {
             t_orig: (0.0, 0.0, 0.0, 0.0),
             picking_c1: true,
             pending_action: None,
+            startup: None,
+            recovery: None,
+            found: None,
+            flat_ok: false,
             allow_close: false,
             paste_keys_down: false,
             status: String::new(),
+            position: String::new(),
         };
         // Lo guardado pisa los valores de fábrica, antes de instalar el estilo.
         if let Some(st) = cc.storage {
@@ -622,7 +879,7 @@ impl App {
             .as_ref()
             .and_then(|p| p.file_name())
             .map(|s| s.to_string_lossy().to_string())
-            .unwrap_or_else(|| "Sin título".into());
+            .unwrap_or_else(|| lang::t("Sin título").into());
         let star = if self.doc.canvas.dirty_file { "*" } else { "" };
         format!("{star}{name} - Lienzo")
     }
@@ -632,9 +889,18 @@ impl App {
     fn sync_texture(&mut self, ctx: &egui::Context) {
         let (w, h) = (self.doc.canvas.w, self.doc.canvas.h);
         let stale = self.tex.as_ref().is_none_or(|t| t.size() != [w, h]);
+        self.checker.get_or_insert_with(|| {
+            let (a, b) = (Color32::WHITE, Color32::from_gray(222));
+            let img = egui::ColorImage::new([2, 2], vec![a, b, b, a]);
+            let repeat = egui::TextureOptions {
+                wrap_mode: egui::TextureWrapMode::Repeat,
+                ..egui::TextureOptions::NEAREST
+            };
+            ctx.load_texture("damero", img, repeat)
+        });
 
         if stale {
-            let img = egui::ColorImage::new([w, h], self.doc.canvas.pixels().to_vec());
+            let img = egui::ColorImage::new([w, h], self.doc.canvas.flatten());
             self.tex = Some(ctx.load_texture("lienzo", img, egui::TextureOptions::NEAREST));
             self.doc.canvas.take_upload();
             return;
@@ -643,11 +909,19 @@ impl App {
         // Sólo la zona sucia. Es el mismo rectángulo que alimenta el historial:
         // una sola cuenta sirve para las dos cosas.
         if let Some(r) = self.doc.canvas.take_upload() {
-            let sub = self.doc.canvas.region(r);
+            let sub = self.doc.canvas.composite(r);
             let img = egui::ColorImage::new([r.w, r.h], sub);
             if let Some(t) = self.tex.as_mut() {
                 t.set_partial([r.x, r.y], img, egui::TextureOptions::NEAREST);
             }
+        }
+    }
+
+    /// El damero que se ve por los huecos del dibujo.
+    fn paint_checker(&self, ui: &egui::Ui, rect: egui::Rect) {
+        if let Some(t) = &self.checker {
+            let uv = egui::Rect::from_min_size(Pos2::ZERO, rect.size() / 16.0);
+            ui.painter().image(t.id(), rect, uv, Color32::WHITE);
         }
     }
 
@@ -656,18 +930,18 @@ impl App {
             self.sel_tex = None;
             return;
         };
-        let Some(px) = sel.pixels() else {
-            self.sel_tex = None;
-            return;
-        };
         let size = [sel.r.w, sel.r.h];
         let stale = self.sel_dirty || self.sel_tex.as_ref().is_none_or(|t| t.size() != size);
         // Estirar cambia `r` sin tocar `px`; el tamaño distinto es justo lo que
         // hace que se rehaga la textura, así que no hace falta nada más.
-        if stale {
-            let img = egui::ColorImage::new(size, px);
+        if sel.px.is_none() {
+            self.sel_tex = None;
+        } else if stale {
+            let img = egui::ColorImage::new(size, sel.pixels().unwrap_or_default());
             self.sel_tex = Some(ctx.load_texture("seleccion", img, egui::TextureOptions::NEAREST));
             self.sel_dirty = false;
+            // Mover lo que flota también es un cambio para la copia de recuperación.
+            self.doc.canvas.rev += 1;
         }
     }
 
@@ -695,7 +969,7 @@ impl App {
                 shapes::brush_stroke(&mut c, *b, w[0], w[1], 5.0, Color32::BLACK, &mut rng);
             }
         }
-        let img = egui::ColorImage::new([T, T * n], c.pixels().to_vec());
+        let img = egui::ColorImage::new([T, T * n], c.flatten());
         self.brush_tex = Some(ctx.load_texture("pinceles", img, egui::TextureOptions::LINEAR));
     }
 
@@ -737,7 +1011,7 @@ impl App {
                 None => {}
             }
         }
-        let img = egui::ColorImage::new([W, H * n], c.pixels().to_vec());
+        let img = egui::ColorImage::new([W, H * n], c.flatten());
         self.stroke_tex = Some(ctx.load_texture("contornos", img, egui::TextureOptions::LINEAR));
         self.stroke_tex_color = col;
     }
@@ -771,6 +1045,7 @@ impl App {
 
     fn reset_document_ui(&mut self) {
         self.text_box = None;
+        self.flat_ok = false;
         self.t_grab = None;
         self.resizing = None;
         self.drawing = false;
@@ -792,11 +1067,12 @@ impl App {
     fn perform_action(&mut self, action: PendingAction, ctx: &egui::Context) {
         match action {
             PendingAction::New(w, h) => {
-                self.doc = Doc::new(w.max(1), h.max(1));
+                // `load` y no `Doc::new`: los colores y la herramienta se conservan.
+                self.doc.load(w, h, vec![Color32::WHITE; w * h]);
                 self.path = None;
                 self.reset_document_ui();
             }
-            PendingAction::Open(path) => self.open_path(&path),
+            PendingAction::Open(path) => self.open_path(&path, ctx),
             PendingAction::Exit => {
                 self.allow_close = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -805,14 +1081,17 @@ impl App {
     }
 
     fn save_current(&mut self, ctx: &egui::Context) -> bool {
+        // Guardar encima de una foto perdería las capas sin avisar: la primera
+        // vez se pregunta dónde.
+        let flattens = |p: &Path| self.doc.canvas.layers().len() > 1 && !is_project_name(p);
         match self.path.clone() {
-            Some(path) => {
+            Some(path) if self.flat_ok || !flattens(&path) => {
                 if self.text_box.is_some() {
                     self.commit_text(ctx);
                 }
                 self.save_to(&path)
             }
-            None => self.save_as(ctx),
+            _ => self.save_as(ctx),
         }
     }
 
@@ -825,11 +1104,15 @@ impl App {
                     self.request_action(PendingAction::Open(p), ctx);
                 }
             }
-            Cmd::Export(scale) => self.export(scale),
+            Cmd::Export(scale) => {
+                self.commit_text(ctx);
+                self.export(scale);
+            }
             Cmd::CopyImage => {
+                self.commit_text(ctx);
+                self.doc.settle();
                 let (w, h) = (self.doc.canvas.w, self.doc.canvas.h);
-                self.doc.commit_selection();
-                self.doc.clipboard = Some((w, h, self.doc.canvas.pixels().to_vec()));
+                self.doc.clipboard = Some((w, h, self.doc.canvas.flatten()));
                 self.copy_to_system();
             }
             Cmd::Reveal => self.reveal(),
@@ -841,13 +1124,13 @@ impl App {
                 self.save_as(ctx);
             }
             Cmd::Undo => {
-                self.doc.commit_selection();
-                self.doc.canvas.undo();
+                self.doc.undo();
+                self.sel_dirty = true;
             }
-            Cmd::Redo => self.doc.canvas.redo(),
+            Cmd::Redo => self.doc.redo(),
             Cmd::Cut | Cmd::Copy => {
                 if self.doc.sel.is_none() {
-                    self.status = "No hay nada seleccionado".into();
+                    self.status = lang::t("No hay nada seleccionado").into();
                 } else {
                     if cmd == Cmd::Cut {
                         self.doc.cut_selection();
@@ -857,8 +1140,8 @@ impl App {
                     self.copy_to_system();
                 }
             }
-            Cmd::Paste => self.paste_from_system(),
-            Cmd::PasteFrom => self.paste_from_file(),
+            Cmd::Paste => self.paste_from_system(ctx),
+            Cmd::PasteFrom => self.paste_from_file(ctx),
             Cmd::SelectAll => self.doc.select_all(),
             Cmd::Delete => self.doc.delete_selection(),
             Cmd::Crop => self.doc.crop_to_selection(),
@@ -875,7 +1158,7 @@ impl App {
                 self.dialogs.ph = self.doc.canvas.h as f32;
             }
             Cmd::Rotate(q) => {
-                self.doc.commit_selection();
+                self.doc.settle();
                 self.doc.canvas.rotate(q);
             }
             Cmd::FlipH => {
@@ -900,6 +1183,7 @@ impl App {
             Cmd::ToggleGrid => self.show_grid = !self.show_grid,
             Cmd::ToggleRulers => self.show_rulers = !self.show_rulers,
             Cmd::ToggleStatusBar => self.show_status = !self.show_status,
+            Cmd::ToggleLayers => self.show_layers = !self.show_layers,
             Cmd::ToggleThumbnail => self.show_thumbnail = !self.show_thumbnail,
             Cmd::ToggleQatBelow => self.qat_below = !self.qat_below,
             Cmd::ToggleRibbonMin => self.ribbon_min = !self.ribbon_min,
@@ -907,14 +1191,14 @@ impl App {
                 if self.text_box.is_some() {
                     self.commit_text(ctx);
                 }
-                self.doc.commit_selection();
+                self.doc.settle();
                 self.print_canvas(false);
             }
             Cmd::PrintPreview => {
                 if self.text_box.is_some() {
                     self.commit_text(ctx);
                 }
-                self.doc.commit_selection();
+                self.doc.settle();
                 self.print_canvas(true);
             }
             Cmd::FullScreen => {
@@ -929,6 +1213,29 @@ impl App {
 
     // -------------------------------------------------------------- archivo
 
+    /// Avisa de un fallo con un archivo. Un diálogo y no sólo la barra de estado,
+    /// que puede estar oculta: creer que algo se guardó cuesta el dibujo.
+    fn fail(&mut self, what: &'static str, error: String) {
+        self.status = format!("{}: {error}", lang::t(what));
+        if !cfg!(test) {
+            rfd::MessageDialog::new()
+                .set_level(rfd::MessageLevel::Error)
+                .set_title("Lienzo")
+                .set_description(&self.status)
+                .show();
+        }
+    }
+
+    /// Si un lienzo de ese tamaño se puede usar. Cuando no, lo avisa.
+    fn check_size(&mut self, w: usize, h: usize, ctx: &egui::Context) -> bool {
+        let ok = canvas::fits(w, h, max_side(ctx))
+            && canvas::layers_fit(w, h, self.doc.canvas.layers().len());
+        if !ok {
+            self.status = too_big(w, h);
+        }
+        ok
+    }
+
     /// Recuerda un archivo en la lista de recientes: el más nuevo primero, sin
     /// repetidos y con tope de ocho.
     fn remember(&mut self, path: &std::path::Path) {
@@ -938,31 +1245,49 @@ impl App {
     }
 
     fn open_file(&mut self, ctx: &egui::Context) {
-        let Some(path) = rfd::FileDialog::new()
-            .add_filter(
-                "Imágenes",
-                &["png", "jpg", "jpeg", "bmp", "gif", "tif", "tiff", "ico"],
-            )
-            .pick_file()
-        else {
+        let Some(path) = open_dialog().pick_file() else {
             return;
         };
         self.request_action(PendingAction::Open(path), ctx);
     }
 
-    fn open_path(&mut self, path: &std::path::Path) {
-        match image::open(path) {
-            Ok(img) => {
-                let rgba = img.to_rgba8();
-                let (w, h) = (rgba.width() as usize, rgba.height() as usize);
-                let px = rgba.pixels().map(|p| opaque_rgba(&p.0)).collect();
-                self.doc.load(w, h, px);
+    fn open_path(&mut self, path: &std::path::Path, ctx: &egui::Context) {
+        let opened = if project::is_project(path) {
+            self.load_project(path, ctx).map(|_| ())
+        } else {
+            read_image(path, max_side(ctx)).map(|(w, h, px)| self.doc.load(w, h, px))
+        };
+        match opened {
+            Ok(()) => {
                 self.reset_document_ui();
                 self.path = Some(path.to_path_buf());
                 self.remember(path);
-                self.status = "Abierto".into();
+                self.status = lang::t("Abierto").into();
             }
-            Err(e) => self.status = format!("No pude abrir: {e}"),
+            Err(e) => self.fail("No pude abrir", e),
+        }
+    }
+
+    /// Trae las capas de un `.lienzo` y devuelve qué archivo se editaba.
+    fn load_project(
+        &mut self,
+        path: &Path,
+        ctx: &egui::Context,
+    ) -> Result<Option<std::path::PathBuf>, String> {
+        let p = project::Project::read(path, max_side(ctx))
+            .ok_or_else(|| lang::t("El archivo está dañado o es demasiado grande").to_string())?;
+        self.doc.load(1, 1, vec![Color32::WHITE]);
+        self.doc.canvas.load_layers(p.w, p.h, p.layers, p.active);
+        Ok(p.path)
+    }
+
+    fn project(&self, path: Option<std::path::PathBuf>) -> project::Project {
+        project::Project {
+            w: self.doc.canvas.w,
+            h: self.doc.canvas.h,
+            active: self.doc.canvas.active(),
+            layers: self.doc.settled_layers(),
+            path,
         }
     }
 
@@ -973,36 +1298,31 @@ impl App {
             (self.doc.canvas.w * scale as usize / 100).max(1),
             (self.doc.canvas.h * scale as usize / 100).max(1),
         );
-        let Some(path) = rfd::FileDialog::new()
-            .add_filter("PNG", &["png"])
-            .add_filter("JPEG", &["jpg", "jpeg"])
-            .set_file_name(format!("copia-{w}x{h}.png"))
-            .save_file()
-        else {
+        // El archivo no pasa por la GPU: sólo importa que entre en memoria.
+        if !canvas::fits(w, h, usize::MAX) {
+            self.fail("No pude exportar", too_big(w, h));
+            return;
+        }
+        let Some(path) = save_dialog(&format!("copia-{w}x{h}"), 0) else {
             return;
         };
-        self.doc.commit_selection();
-        let mut buf = image::RgbaImage::new(w as u32, h as u32);
+        self.doc.settle();
         let (cw, chh) = (self.doc.canvas.w, self.doc.canvas.h);
-        let px = self.doc.canvas.pixels();
-        for y in 0..h {
-            let sy = y * chh / h;
-            for x in 0..w {
-                let sx = x * cw / w;
-                let p = px[sy * cw + sx];
-                buf.put_pixel(x as u32, y as u32, image::Rgba([p.r(), p.g(), p.b(), 255]));
-            }
-        }
-        match buf.save(&path) {
-            Ok(()) => self.status = format!("Exportado a {w} × {h} px"),
-            Err(e) => self.status = format!("No pude exportar: {e}"),
+        let src = self.canvas_image();
+        let buf = image::RgbaImage::from_fn(w as u32, h as u32, |x, y| {
+            let (sx, sy) = (x as usize * cw / w, y as usize * chh / h);
+            *src.get_pixel(sx as u32, sy as u32)
+        });
+        match write_image(&buf, &path) {
+            Ok(()) => self.status = format!("{}: {w} × {h} px", lang::t("Exportado")),
+            Err(e) => self.fail("No pude exportar", e),
         }
     }
 
     /// Abre la carpeta del archivo y lo deja seleccionado.
     fn reveal(&mut self) {
         let Some(path) = self.path.clone() else {
-            self.status = "Guardá el dibujo primero".into();
+            self.status = lang::t("Guardá el dibujo primero").into();
             return;
         };
         let r = if cfg!(target_os = "macos") {
@@ -1019,45 +1339,36 @@ impl App {
             std::process::Command::new("xdg-open").arg(dir).spawn()
         };
         if let Err(e) = r {
-            self.status = format!("No pude abrir el explorador: {e}");
+            self.status = format!("{}: {e}", lang::t("No pude abrir el explorador"));
         }
     }
 
     /// "Pegar desde" de Paint: trae una imagen de disco y la deja flotando
     /// encima del dibujo, sin reemplazarlo — que es lo que la distingue de Abrir.
-    fn paste_from_file(&mut self) {
-        let Some(path) = rfd::FileDialog::new()
-            .add_filter(
-                "Imágenes",
-                &["png", "jpg", "jpeg", "bmp", "gif", "tif", "tiff", "ico"],
-            )
-            .pick_file()
-        else {
+    fn paste_from_file(&mut self, ctx: &egui::Context) {
+        let Some(path) = open_dialog().pick_file() else {
             return;
         };
-        match image::open(&path) {
-            Ok(img) => {
-                let rgba = img.to_rgba8();
-                let (w, h) = (rgba.width() as usize, rgba.height() as usize);
-                let px = rgba.pixels().map(|p| opaque_rgba(&p.0)).collect();
-                self.doc.paste(w, h, px);
-                self.sel_dirty = true;
-                self.status = format!("Pegado desde {}", path.display());
-            }
-            Err(e) => self.status = format!("No pude abrir: {e}"),
+        match read_image(&path, max_side(ctx)) {
+            Ok((w, h, px)) => self.paste(w, h, px, ctx),
+            Err(e) => self.fail("No pude abrir", e),
+        }
+    }
+
+    /// Pegar agranda el lienzo eje por eje, así que se mide el resultado.
+    fn paste(&mut self, w: usize, h: usize, px: Vec<Color32>, ctx: &egui::Context) {
+        let (cw, ch) = (self.doc.canvas.w, self.doc.canvas.h);
+        if self.check_size(cw.max(w), ch.max(h), ctx) {
+            self.doc.paste(w, h, px);
+            self.sel_dirty = true;
+            self.status = lang::t("Pegado").into();
         }
     }
 
     fn save_as(&mut self, ctx: &egui::Context) -> bool {
-        let Some(path) = rfd::FileDialog::new()
-            .add_filter("PNG", &["png"])
-            .add_filter("JPEG", &["jpg", "jpeg"])
-            .add_filter("Mapa de bits", &["bmp"])
-            .add_filter("GIF", &["gif"])
-            .add_filter("TIFF", &["tif", "tiff"])
-            .set_file_name("dibujo.png")
-            .save_file()
-        else {
+        let stem = self.path.as_ref().and_then(|p| p.file_stem());
+        let stem = stem.map_or("dibujo".into(), |s| s.to_string_lossy().into_owned());
+        let Some(path) = save_dialog(&stem, self.doc.canvas.layers().len()) else {
             return false;
         };
         if self.text_box.is_some() {
@@ -1065,6 +1376,7 @@ impl App {
         }
         if self.save_to(&path) {
             self.path = Some(path);
+            self.flat_ok = true;
             true
         } else {
             false
@@ -1072,58 +1384,57 @@ impl App {
     }
 
     fn save_to(&mut self, path: &std::path::Path) -> bool {
-        self.doc.commit_selection();
-        match self.canvas_image().save(path) {
+        self.doc.settle();
+        let project = is_project_name(path);
+        let saved = if project {
+            write_file(path, |tmp| self.project(None).write(tmp))
+        } else {
+            write_image(&self.canvas_image(), path)
+        };
+        match saved {
             Ok(()) => {
                 self.doc.canvas.dirty_file = false;
                 self.remember(path);
-                self.status = format!("Guardado en {}", path.display());
+                self.status = format!("{}: {}", lang::t("Guardado"), path.display());
+                if !project && self.doc.canvas.layers().len() > 1 {
+                    self.status += " · ";
+                    self.status += lang::t("Las capas sólo se conservan en un archivo .lienzo");
+                }
                 true
             }
             Err(e) => {
-                self.status = format!("No pude guardar: {e}");
+                self.fail("No pude guardar", e);
                 false
             }
         }
     }
 
     fn canvas_image(&self) -> image::RgbaImage {
-        let (w, h) = (self.doc.canvas.w, self.doc.canvas.h);
-        let mut buf = image::RgbaImage::new(w as u32, h as u32);
-        for (i, p) in self.doc.canvas.pixels().iter().enumerate() {
-            buf.put_pixel(
-                (i % w) as u32,
-                (i / w) as u32,
-                image::Rgba([p.r(), p.g(), p.b(), 255]),
-            );
-        }
-        buf
+        let (w, h) = (self.doc.canvas.w as u32, self.doc.canvas.h as u32);
+        image::RgbaImage::from_raw(w, h, project::to_rgba(&self.doc.canvas.flatten()))
+            .expect("cuatro bytes por píxel")
     }
 
     fn print_canvas(&mut self, preview: bool) {
         let path = std::env::temp_dir().join(format!("lienzo-print-{}.png", std::process::id()));
-        if let Err(e) = self.canvas_image().save(&path) {
-            self.status = format!("No pude preparar la impresión: {e}");
+        if let Err(e) = on_white(&self.canvas_image()).save(&path) {
+            self.status = format!("{}: {e}", lang::t("No pude imprimir"));
             return;
         }
 
         if preview {
             self.status = match open_system_viewer(&path) {
-                Ok(()) => "Vista previa abierta en el visor del sistema".into(),
-                Err(e) => format!("No pude abrir la vista previa: {e}"),
+                Ok(()) => lang::t("Vista previa abierta en el visor del sistema").into(),
+                Err(e) => format!("{}: {e}", lang::t("No pude abrir la vista previa")),
             };
             return;
         }
 
         self.status = match send_to_system_printer(&path) {
-            Ok(()) => "Enviado a la impresora predeterminada".into(),
+            Ok(()) => lang::t("Enviado a la impresora predeterminada").into(),
             Err(print_error) => match open_system_viewer(&path) {
-                Ok(()) => format!(
-                    "No pude enviarlo directamente ({print_error}); se abrió el visor para imprimir"
-                ),
-                Err(open_error) => format!(
-                    "No pude imprimir ({print_error}) ni abrir la vista previa ({open_error})"
-                ),
+                Ok(()) => lang::t("Imprimí desde el visor que se abrió").into(),
+                Err(_) => format!("{}: {print_error}", lang::t("No pude imprimir")),
             },
         };
     }
@@ -1139,7 +1450,12 @@ impl App {
         };
         let mut bytes = Vec::with_capacity(w * h * 4);
         for p in &px {
-            bytes.extend_from_slice(&[p.r(), p.g(), p.b(), 255]);
+            // Lo de afuera de un lazo sale transparente, y blanco para los
+            // programas que ignoran el alfa.
+            bytes.extend_from_slice(&match *p {
+                Color32::TRANSPARENT => [255, 255, 255, 0],
+                p => p.to_srgba_unmultiplied(),
+            });
         }
         let img = arboard::ImageData {
             width: w,
@@ -1147,8 +1463,8 @@ impl App {
             bytes: std::borrow::Cow::Owned(bytes),
         };
         match arboard::Clipboard::new().and_then(|mut c| c.set_image(img)) {
-            Ok(()) => self.status = "Copiado".into(),
-            Err(e) => self.status = format!("No pude copiar: {e}"),
+            Ok(()) => self.status = lang::t("Copiado").into(),
+            Err(e) => self.status = format!("{}: {e}", lang::t("No pude copiar")),
         }
     }
 
@@ -1156,28 +1472,20 @@ impl App {
     /// #2108 lleva abierto desde 2022—, así que se llama a arboard directo.
     /// Lo pegado se convierte en una selección flotante, que es la misma
     /// maquinaria de la herramienta Seleccionar: pegar no es una función nueva.
-    fn paste_from_system(&mut self) {
+    fn paste_from_system(&mut self, ctx: &egui::Context) {
         match arboard::Clipboard::new().and_then(|mut c| c.get_image()) {
             Ok(img) => {
                 let (w, h) = (img.width, img.height);
-                // arboard entrega RGBA sin premultiplicar; el lienzo es opaco.
-                let px: Vec<Color32> = img
-                    .bytes
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|c| opaque_rgba(c))
-                    .collect();
-                if px.len() == w * h {
-                    self.doc.paste(w, h, px);
-                    self.sel_dirty = true;
-                    self.status = "Pegado".into();
-                }
+                let px = project::from_rgba(&img.bytes);
+                self.paste(w, h, px, ctx);
             }
             // Sin imagen en el portapapeles, se cae al portapapeles interno.
-            Err(_) => self.doc.paste_from_clipboard(),
+            Err(_) => {
+                if let Some((w, h, px)) = self.doc.clipboard.clone() {
+                    self.paste(w, h, px, ctx);
+                }
+            }
         }
-        self.sel_dirty = true;
     }
 
     // -------------------------------------------------------------- teclado
@@ -1185,10 +1493,20 @@ impl App {
     fn keyboard(&mut self, ctx: &egui::Context) -> Vec<Cmd> {
         let mut cmds = Vec::new();
         let paste_keys_were_down = self.paste_keys_down;
-        let focused = ctx.input(|i| i.focused);
+        let (focused, refocused) = ctx.input(|i| {
+            let gained = |e: &egui::Event| matches!(e, egui::Event::WindowFocused(true));
+            (i.focused, i.events.iter().any(gained))
+        });
         self.paste_keys_down = focused && system_paste_keys_down();
-        let system_paste_pressed =
-            is_system_paste_pressed(focused, self.paste_keys_down, paste_keys_were_down);
+        let system_paste_pressed = is_system_paste_pressed(
+            focused,
+            refocused,
+            self.paste_keys_down,
+            paste_keys_were_down,
+        );
+        if self.found.is_some() {
+            return cmds;
+        }
         if self.pending_action.is_some() {
             if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
                 self.pending_action = None;
@@ -1196,9 +1514,10 @@ impl App {
             }
             return cmds;
         }
-        // Mientras se escribe el paso de zoom, Backspace, Ctrl+A y el resto
-        // de teclas de edición pertenecen al campo, no al lienzo.
-        if ctx.memory(|memory| memory.has_focus(egui::Id::new(ZOOM_STEP_EDIT_ID))) {
+        // Mientras se escribe en un campo de la barra —zoom, paso o grosor—,
+        // Backspace, Ctrl+A y el resto son suyos. El cuadro de texto del lienzo
+        // sigue de largo: abajo tiene sus propias teclas.
+        if self.text_box.is_none() && !self.dialogs.any_open() && ctx.text_edit_focused() {
             return cmds;
         }
         // Si hay un cuadro de texto o un diálogo abierto, las teclas son suyos.
@@ -1423,6 +1742,7 @@ impl App {
                     }
 
                     // El bitmap.
+                    self.paint_checker(ui, rect);
                     if let Some(t) = &self.tex {
                         ui.painter().image(
                             t.id(),
@@ -1570,7 +1890,7 @@ impl App {
 
                     self.handle_pointer(ui, &resp, rect, zoom);
                     self.set_cursor(ui, &resp, rect, zoom);
-                    self.draw_overlays(ui, rect, zoom, &theme);
+                    self.draw_overlays(ui, rect, zoom);
                     self.resize_handles(ui, rect, zoom, &theme);
                 });
                 ui.add_space(6.0);
@@ -1600,11 +1920,23 @@ impl App {
         if self.doc.tool == Tool::Select {
             if let (Some(sel), Some(m)) = (&self.doc.sel, ui.input(|i| i.pointer.hover_pos())) {
                 let c = ((m.x - rect.left()) / zoom, (m.y - rect.top()) / zoom);
-                let grab = 7.0 / zoom;
+                let grab = GRAB / zoom;
+                if let Some(h) = self.doc.rotate_handle(grab) {
+                    if self.doc.turning().is_some() {
+                        ctx.set_cursor_icon(C::Grabbing);
+                        return;
+                    }
+                    if (c.0 - h.0).hypot(c.1 - h.1) <= grab {
+                        ctx.set_cursor_icon(C::Grab);
+                        return;
+                    }
+                }
+                // Las manijas van en ronda: cada 45° de giro, la siguiente.
+                let turned = (sel.angle.to_degrees() / 45.0).round() as usize;
                 for i in 0..8 {
                     let h = sel.handle(i);
                     if (c.0 - h.0).abs() <= grab && (c.1 - h.1).abs() <= grab {
-                        ctx.set_cursor_icon(match i {
+                        ctx.set_cursor_icon(match (i + turned) % 8 {
                             0 | 4 => C::ResizeNwSe,
                             2 | 6 => C::ResizeNeSw,
                             1 | 5 => C::ResizeVertical,
@@ -1613,7 +1945,7 @@ impl App {
                         return;
                     }
                 }
-                if sel.r.contains(c.0 as i32, c.1 as i32) {
+                if sel.contains(c) {
                     ctx.set_cursor_icon(C::Move);
                     return;
                 }
@@ -1721,7 +2053,7 @@ impl App {
         let c = to_canvas(pos);
 
         if resp.hovered() {
-            self.status = format!("{}, {} px", c.0 as i32, c.1 as i32);
+            self.position = format!("{}, {} px", c.0 as i32, c.1 as i32);
         }
 
         // La lupa hace zoom acá, no en el documento: es cosa de la vista.
@@ -1734,17 +2066,23 @@ impl App {
             return;
         }
 
+        let presses = (l_down || r_down) && resp.hovered();
+        if presses && self.doc.tool != Tool::Picker && !self.doc.canvas.active_layer().visible {
+            self.status = lang::t("La capa está oculta").into();
+            return;
+        }
+
         // El texto no pinta: abre un cuadro sobre el lienzo y se edita ahí.
         if self.doc.tool == Tool::Text {
             self.text_pointer(resp, c, l_down, held, released, zoom);
             return;
         }
 
-        if (l_down || r_down) && resp.hovered() {
+        if presses {
             self.drawing = true;
             // Las manijas miden lo mismo en pantalla a cualquier zoom, así
             // que el radio de agarre se mide en píxeles del lienzo.
-            self.doc.down(c, r_down, 7.0 / zoom);
+            self.doc.down(c, r_down, GRAB / zoom);
             self.sel_dirty = true;
         } else if self.drawing {
             if released {
@@ -1753,6 +2091,9 @@ impl App {
                 self.sel_dirty = true;
             } else {
                 self.doc.drag_to(c, shift);
+                if let Some(deg) = self.doc.turning() {
+                    self.position = format!("{deg:.0}°");
+                }
                 if self.doc.sel.is_some() {
                     self.sel_dirty = true;
                 }
@@ -1940,15 +2281,18 @@ impl App {
                     } else {
                         ch
                     };
-                    self.resizing = Some((nw.min(8000), nh.min(8000)));
+                    let max = max_side(ui.ctx()).min(8000);
+                    // El eje que no se arrastra conserva su tamaño, aunque sea mayor.
+                    self.resizing = Some((nw.min(max.max(cw)), nh.min(max.max(ch))));
                 }
             }
             if resp.drag_stopped() {
                 if let Some((nw, nh)) = self.resizing.take() {
                     let bg = self.doc.color2;
-                    self.doc.commit_selection();
-                    self.doc.canvas.resize_canvas(nw, nh, bg);
-                    self.tex = None;
+                    if self.check_size(nw, nh, ui.ctx()) {
+                        self.doc.settle();
+                        self.doc.canvas.resize_canvas(nw, nh, bg);
+                    }
                 }
             }
         }
@@ -1962,46 +2306,35 @@ impl App {
                 egui::Stroke::new(1.0, Color32::from(theme.accent)),
                 egui::StrokeKind::Outside,
             );
-            self.status = format!("{nw} × {nh} px");
+            self.position = format!("{nw} × {nh} px");
         }
     }
 
-    fn draw_overlays(&self, ui: &egui::Ui, rect: egui::Rect, zoom: f32, theme: &Theme) {
+    fn draw_overlays(&self, ui: &egui::Ui, rect: egui::Rect, zoom: f32) {
         let to_screen = |x: f32, y: f32| Pos2::new(rect.left() + x * zoom, rect.top() + y * zoom);
         let p = ui.painter();
 
-        // Vista previa de la forma en curso, encima del bitmap.
-        if !self.doc.preview.is_empty() {
-            let pts = &self.doc.preview;
-            let s = egui::Stroke::new(1.0, self.doc.color1);
-            for i in 0..pts.len().saturating_sub(1) {
-                p.line_segment(
-                    [
-                        to_screen(pts[i].0, pts[i].1),
-                        to_screen(pts[i + 1].0, pts[i + 1].1),
-                    ],
-                    s,
-                );
-            }
-            if self.doc.preview_closed && pts.len() > 2 {
-                let (a, b) = (pts[pts.len() - 1], pts[0]);
-                p.line_segment([to_screen(a.0, a.1), to_screen(b.0, b.1)], s);
-            }
-        }
-
         // Selección: los píxeles flotantes y el marco.
         if let Some(sel) = &self.doc.sel {
-            let sr = egui::Rect::from_min_size(
-                to_screen(sel.r.x as f32, sel.r.y as f32),
-                vec2(sel.r.w as f32 * zoom, sel.r.h as f32 * zoom),
-            );
+            let at = |h: shapes::Pt| {
+                let c = sel.place(h);
+                to_screen(c.0, c.1)
+            };
+            let corners = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)];
+            // Los colores son fijos y no del tema: el marco va sobre el dibujo,
+            // y con un tema oscuro el texto es claro y no se vería en blanco.
+            let (light, dark) = (Color32::WHITE, Color32::from_gray(70));
             if let Some(t) = &self.sel_tex {
-                p.image(
-                    t.id(),
-                    sr,
-                    egui::Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                    Color32::WHITE,
-                );
+                let mut mesh = egui::Mesh::with_texture(t.id());
+                mesh.vertices = corners
+                    .map(|h| egui::epaint::Vertex {
+                        pos: at(h),
+                        uv: h.into(),
+                        color: Color32::WHITE,
+                    })
+                    .to_vec();
+                mesh.indices = vec![0, 1, 2, 0, 2, 3];
+                p.add(mesh);
             }
             if let Some(lasso) = sel.lasso.as_ref().filter(|p| p.len() > 1) {
                 let (mut min_x, mut min_y, mut max_x, mut max_y) =
@@ -2015,22 +2348,17 @@ impl App {
                 let (w, h) = ((max_x - min_x).max(1.0), (max_y - min_y).max(1.0));
                 let mut outline: Vec<Pos2> = lasso
                     .iter()
-                    .map(|&(x, y)| {
-                        Pos2::new(
-                            sr.left() + (x - min_x) / w * sr.width(),
-                            sr.top() + (y - min_y) / h * sr.height(),
-                        )
-                    })
+                    .map(|&(x, y)| at(((x - min_x) / w, (y - min_y) / h)))
                     .collect();
                 outline.push(outline[0]);
                 p.add(egui::Shape::line(
                     outline.clone(),
-                    egui::Stroke::new(3.0, Color32::WHITE),
+                    egui::Stroke::new(3.0, light),
                 ));
                 let offset = (ui.ctx().input(|i| i.time) as f32 * 16.0) % 8.0;
                 p.extend(egui::Shape::dashed_line_with_offset(
                     &outline,
-                    egui::Stroke::new(1.0, Color32::from(theme.text)),
+                    egui::Stroke::new(1.0, dark),
                     &[4.0],
                     &[4.0],
                     offset,
@@ -2038,30 +2366,30 @@ impl App {
                 ui.ctx().request_repaint();
             } else {
                 // Doble marco para que se vea sobre cualquier fondo.
-                p.rect_stroke(
-                    sr,
-                    0.0,
-                    egui::Stroke::new(1.0, Color32::WHITE),
-                    egui::StrokeKind::Outside,
-                );
-                p.rect_stroke(
-                    sr.expand(1.0),
-                    0.0,
-                    egui::Stroke::new(1.0, Color32::from(theme.text)),
-                    egui::StrokeKind::Outside,
-                );
+                for s in [egui::Stroke::new(3.0, light), egui::Stroke::new(1.0, dark)] {
+                    p.add(egui::Shape::closed_line(corners.map(at).to_vec(), s));
+                }
+            }
+
+            // El tirador redondo para girarla, unido al borde como en Word.
+            if let Some(h) = self.doc.rotate_handle(GRAB / zoom) {
+                let c = to_screen(h.0, h.1);
+                for s in [egui::Stroke::new(3.0, light), egui::Stroke::new(1.0, dark)] {
+                    p.line_segment([at((0.5, 0.0)), c], s);
+                }
+                p.circle(c, 6.0, light, egui::Stroke::new(1.5, dark));
+                p.circle_filled(c, 2.0, dark);
             }
 
             // Las ocho manijas para estirarla. Miden lo mismo en pantalla a
             // cualquier zoom: son para el mouse, no parte del dibujo.
-            for (hx, hy) in doc::SEL_HANDLES {
-                let c = Pos2::new(sr.left() + hx * sr.width(), sr.top() + hy * sr.height());
-                let hr = egui::Rect::from_center_size(c, vec2(7.0, 7.0));
-                p.rect_filled(hr, 0.0, Color32::WHITE);
+            for h in doc::SEL_HANDLES {
+                let hr = egui::Rect::from_center_size(at(h), vec2(7.0, 7.0));
+                p.rect_filled(hr, 0.0, light);
                 p.rect_stroke(
                     hr,
                     0.0,
-                    egui::Stroke::new(1.0, Color32::from(theme.text)),
+                    egui::Stroke::new(1.0, dark),
                     egui::StrokeKind::Inside,
                 );
             }
@@ -2103,8 +2431,8 @@ impl App {
                 use doc::SelectMode::*;
                 let mut stay = true;
                 for (label, m) in [
-                    ("Selección rectangular", Rectangular),
-                    ("Selección de forma libre", FreeForm),
+                    (lang::t("Selección rectangular"), Rectangular),
+                    (lang::t("Selección de forma libre"), FreeForm),
                 ] {
                     if ui::menu_row(ui, theme, Icon::None, label, Some(mode == m)) {
                         set_mode = Some(m);
@@ -2267,18 +2595,26 @@ impl App {
                 let mut stay = true;
                 for (label, icon, cmd) in [
                     (
-                        "Girar 90° a la derecha",
+                        lang::t("Girar 90° a la derecha"),
                         Icon::I(Ico::Rotate),
                         Cmd::Rotate(1),
                     ),
                     (
-                        "Girar 90° a la izquierda",
+                        lang::t("Girar 90° a la izquierda"),
                         Icon::I(Ico::Rotate),
                         Cmd::Rotate(3),
                     ),
-                    ("Girar 180°", Icon::I(Ico::Rotate), Cmd::Rotate(2)),
-                    ("Voltear horizontalmente", Icon::I(Ico::FlipH), Cmd::FlipH),
-                    ("Voltear verticalmente", Icon::I(Ico::FlipV), Cmd::FlipV),
+                    (lang::t("Girar 180°"), Icon::I(Ico::Rotate), Cmd::Rotate(2)),
+                    (
+                        lang::t("Voltear horizontalmente"),
+                        Icon::I(Ico::FlipH),
+                        Cmd::FlipH,
+                    ),
+                    (
+                        lang::t("Voltear verticalmente"),
+                        Icon::I(Ico::FlipV),
+                        Cmd::FlipV,
+                    ),
                 ] {
                     if ui::menu_row(ui, theme, icon, label, None) {
                         pending.push(cmd);
@@ -2377,18 +2713,18 @@ impl App {
                 }
                 ui::menu_sep(ui, theme);
                 let mover = if below {
-                    "Mostrar encima de la cinta"
+                    lang::t("Mostrar encima de la cinta")
                 } else {
-                    "Mostrar debajo de la cinta"
+                    lang::t("Mostrar debajo de la cinta")
                 };
                 if ui::menu_row(ui, theme, Icon::None, mover, None) {
                     pending.push(Cmd::ToggleQatBelow);
                     stay = false;
                 }
                 let colapsar = if minimized {
-                    "Expandir la cinta"
+                    lang::t("Expandir la cinta")
                 } else {
-                    "Minimizar la cinta"
+                    lang::t("Minimizar la cinta")
                 };
                 if ui::menu_row(ui, theme, Icon::None, colapsar, None) {
                     pending.push(Cmd::ToggleRibbonMin);
@@ -2546,7 +2882,6 @@ impl App {
                         Some(lang::t("Cancelar")),
                     ) {
                         Some(true) => {
-                            self.doc.commit_selection();
                             let (w, h) = (self.doc.canvas.w as f32, self.doc.canvas.h as f32);
                             let (nw, nh) = if self.dialogs.by_percent {
                                 (w * self.dialogs.rw / 100.0, h * self.dialogs.rh / 100.0)
@@ -2555,17 +2890,16 @@ impl App {
                             };
                             let nw = nw.round().max(1.0) as usize;
                             let nh = nh.round().max(1.0) as usize;
-                            if nw != self.doc.canvas.w || nh != self.doc.canvas.h {
-                                self.doc.canvas.scale(nw, nh);
-                            }
-                            if self.dialogs.skew_x != 0.0 || self.dialogs.skew_y != 0.0 {
+                            let (sx, sy) = (self.dialogs.skew_x, self.dialogs.skew_y);
+                            let (fw, fh) = canvas::skewed_size(nw, nh, sx, sy);
+                            // Si no entra, el diálogo queda abierto para corregirlo.
+                            if self.check_size(nw, nh, ctx) && self.check_size(fw, fh, ctx) {
                                 let bg = self.doc.color2;
-                                self.doc
-                                    .canvas
-                                    .skew(self.dialogs.skew_x, self.dialogs.skew_y, bg);
+                                self.doc.settle();
+                                self.doc.canvas.scale(nw, nh);
+                                self.doc.canvas.skew(sx, sy, bg);
+                                resize = false;
                             }
-                            self.tex = None;
-                            resize = false;
                         }
                         Some(false) => resize = false,
                         None => {}
@@ -2625,7 +2959,7 @@ impl App {
                             ui.add_space(4.0);
                             ui.label(
                                 egui::RichText::new(
-                                    "Recorta o agranda el lienzo. Para escalar el dibujo, usá Cambiar tamaño.",
+                                    lang::t("Recorta o agranda el lienzo. Para escalar el dibujo, usá Cambiar tamaño."),
                                 )
                                 .size(theme.font_size - 1.0)
                                 .color(Color32::from(theme.text_dim)),
@@ -2659,8 +2993,9 @@ impl App {
                                 iw,
                                 lang::t("Deshacer"),
                                 &format!(
-                                    "{} pasos · {:.0} KB",
+                                    "{} {} · {:.0} KB",
                                     self.doc.canvas.undo_len(),
+                                    lang::t("pasos"),
                                     self.doc.canvas.undo_bytes() as f32 / 1024.0
                                 ),
                             );
@@ -2674,7 +3009,7 @@ impl App {
                                     .as_ref()
                                     .and_then(|p| p.file_name())
                                     .map(|n| n.to_string_lossy().to_string())
-                                    .unwrap_or_else(|| "sin guardar".into()),
+                                    .unwrap_or_else(|| lang::t("sin guardar").into()),
                             );
                         });
                         ui.add_space(14.0);
@@ -2693,11 +3028,10 @@ impl App {
 
             self.dialogs.pw = w;
             self.dialogs.ph = h;
-            if accept {
+            if accept && self.check_size(w as usize, h as usize, ctx) {
                 let bg = self.doc.color2;
-                self.doc.commit_selection();
+                self.doc.settle();
                 self.doc.canvas.resize_canvas(w as usize, h as usize, bg);
-                self.tex = None;
             }
         }
         self.dialogs.properties = props;
@@ -2753,7 +3087,7 @@ impl App {
                     ui.painter().text(
                         Pos2::new(hd.left() + 12.0, hd.center().y),
                         egui::Align2::LEFT_CENTER,
-                        format!("Modificar colores — {target}"),
+                        format!("{} — {target}", lang::t("Modificar colores")),
                         egui::FontId::proportional(theme.font_size + 0.5),
                         theme.text.into(),
                     );
@@ -2950,8 +3284,8 @@ impl App {
                                 .show(ui, |ui| {
                                     // Windows numera matiz, saturación y luz de
                                     // 0 a 240, no de 0 a 255. Se respeta.
-                                    let hsl = ["Matiz", "Sat", "Lum"];
-                                    let rgbl = ["Rojo", "Verde", "Azul"];
+                                    let hsl = [lang::t("Matiz"), lang::t("Sat"), lang::t("Lum")];
+                                    let rgbl = [lang::t("Rojo"), lang::t("Verde"), lang::t("Azul")];
                                     for i in 0..3 {
                                         ui.label(hsl[i]);
                                         let mut n = (hsv[i] * 240.0).round();
@@ -3021,8 +3355,10 @@ impl App {
                         Pos2::new(ok.left() - 8.0 - 84.0, ft.center().y - 14.0),
                         vec2(84.0, 28.0),
                     );
-                    for (r, label, primary) in [(ok, "Aceptar", true), (cancel, "Cancelar", false)]
-                    {
+                    for (r, label, primary) in [
+                        (ok, lang::t("Aceptar"), true),
+                        (cancel, lang::t("Cancelar"), false),
+                    ] {
                         let resp = ui.interact(r, ui.id().with(label), Sense::click());
                         let (bg, fg) = if primary {
                             (
@@ -3124,7 +3460,7 @@ impl App {
                     ui.painter().text(
                         Pos2::new(hd.left() + 12.0, hd.center().y),
                         egui::Align2::LEFT_CENTER,
-                        "Archivo",
+                        lang::t("Archivo"),
                         egui::FontId::proportional(theme.font_size + 0.5),
                         theme.file_tab_text.into(),
                     );
@@ -3547,11 +3883,9 @@ impl App {
                             }
                             Pane::New => {
                                 caption(ui, &theme, lang::t("Tamaño del lienzo"));
-                                let all: Vec<(String, usize, usize)> =
-                                    std::iter::once(("Igual que ahora".to_string(), cw, ch))
-                                        .chain(
-                                            PRESETS.iter().map(|(n, w, h)| (n.to_string(), *w, *h)),
-                                        )
+                                let all: Vec<(&str, usize, usize)> =
+                                    std::iter::once((lang::t("Igual que ahora"), cw, ch))
+                                        .chain(PRESETS.iter().map(|(n, w, h)| (lang::t(n), *w, *h)))
                                         .collect();
                                 for row in all.chunks(2) {
                                     ui.horizontal(|ui| {
@@ -3606,9 +3940,9 @@ impl App {
                                 caption(ui, &theme, lang::t("Archivos recientes"));
                                 if recent.is_empty() {
                                     ui.label(
-                                        egui::RichText::new(
+                                        egui::RichText::new(lang::t(
                                             "Todavía no abriste ni guardaste ningún dibujo.",
-                                        )
+                                        ))
                                         .size(theme.font_size)
                                         .color(Color32::from(theme.text_dim)),
                                     );
@@ -3663,9 +3997,12 @@ impl App {
                                 ui.add_space(8.0);
                                 let (w, h) = (cw * scale as usize / 100, ch * scale as usize / 100);
                                 ui.label(
-                                    egui::RichText::new(format!("Saldrá en {w} × {h} px"))
-                                        .size(theme.font_size)
-                                        .color(Color32::from(theme.text_dim)),
+                                    egui::RichText::new(format!(
+                                        "{}: {w} × {h} px",
+                                        lang::t("Tamaño final")
+                                    ))
+                                    .size(theme.font_size)
+                                    .color(Color32::from(theme.text_dim)),
                                 );
                                 ui.add_space(12.0);
                                 // Guardar como sólo cambia el formato. Esto saca
@@ -3798,7 +4135,7 @@ impl App {
                     });
 
                     ui.add_space(16.0);
-                    if ui::dialog_footer(ui, &theme, W, "Cerrar", None).is_some() {
+                    if ui::dialog_footer(ui, &theme, W, lang::t("Cerrar"), None).is_some() {
                         about = false;
                     }
                 });
@@ -3809,52 +4146,24 @@ impl App {
     }
 
     fn unsaved_dialog(&mut self, ctx: &egui::Context) {
-        const W: f32 = 360.0;
         let Some(action) = self.pending_action.clone() else {
             return;
         };
-        let theme = self.theme().clone();
-        let name = self
-            .path
-            .as_ref()
-            .and_then(|p| p.file_name())
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "Sin título".into());
-        let mut choice = None;
-
-        egui::Modal::new(egui::Id::new("cambios_sin_guardar"))
-            .frame(ui::dialog_frame(&theme))
-            .show(ctx, |ui| {
-                ui.set_width(W);
-                if ui::dialog_header(ui, &theme, W, "Cambios sin guardar") {
-                    choice = Some(2);
-                }
-
-                ui.add_space(18.0);
-                ui.horizontal(|ui| {
-                    ui.add_space(16.0);
-                    ui.vertical(|ui| {
-                        ui.set_width(W - 32.0);
-                        ui.label(format!("¿Querés guardar los cambios de «{name}»?"));
-                    });
-                    ui.add_space(16.0);
-                });
-                ui.add_space(18.0);
-
-                if let Some(i) = ui::dialog_footer_buttons(
-                    ui,
-                    &theme,
-                    W,
-                    &[
-                        (lang::t("Guardar"), true),
-                        ("No guardar", false),
-                        (lang::t("Cancelar"), false),
-                    ],
-                ) {
-                    choice = Some(i);
-                }
-            });
-
+        let choice = question(
+            ctx,
+            self.theme(),
+            lang::t("Cambios sin guardar"),
+            &format!(
+                "{} «{}»",
+                lang::t("¿Querés guardar los cambios?"),
+                file_label(self.path.as_deref())
+            ),
+            [
+                lang::t("Guardar"),
+                lang::t("No guardar"),
+                lang::t("Cancelar"),
+            ],
+        );
         match choice {
             Some(0) if self.save_current(ctx) => {
                 self.pending_action = None;
@@ -3869,6 +4178,216 @@ impl App {
                 self.allow_close = false;
             }
             _ => {}
+        }
+    }
+
+    // --------------------------------------------------------- recuperación
+
+    /// Ofrece el dibujo de una ventana que se cerró de golpe.
+    fn recovery_dialog(&mut self, ctx: &egui::Context) {
+        let Some(found) = self.found.clone() else {
+            return;
+        };
+        let choice = question(
+            ctx,
+            self.theme(),
+            lang::t("Recuperar el dibujo"),
+            lang::t("Lienzo se cerró sin guardar un dibujo. ¿Querés recuperarlo?"),
+            [
+                lang::t("Recuperar"),
+                lang::t("Descartar"),
+                lang::t("Más tarde"),
+            ],
+        );
+        match choice {
+            Some(0) => match self.load_project(&found, ctx) {
+                Ok(path) => {
+                    self.found = None;
+                    self.reset_document_ui();
+                    self.path = path;
+                    self.flat_ok = false;
+                    self.doc.canvas.touch();
+                    self.status = lang::t("Dibujo recuperado").into();
+                }
+                Err(e) => self.fail("No pude recuperar", e),
+            },
+            Some(1) => {
+                self.found = self.recovery.as_mut().and_then(|r| {
+                    r.clear(true);
+                    r.adopt()
+                });
+            }
+            Some(2) => {
+                self.found = None;
+                self.recovery = recovery_dir().map(project::Recovery::new);
+            }
+            _ => {}
+        }
+    }
+
+    /// Copia cada tanto lo que no está guardado, y borra la copia cuando sobra.
+    fn autosave(&mut self, ctx: &egui::Context) {
+        if self.found.is_some() {
+            return;
+        }
+        let unsaved = self.doc.canvas.dirty_file;
+        let rev = self.doc.canvas.rev;
+        let Some(recovery) = self.recovery.as_mut() else {
+            return;
+        };
+        if !unsaved {
+            recovery.clear(false);
+            return;
+        }
+        let due = recovery.due(rev);
+        if due && !self.drawing {
+            let project = self.project(self.path.clone());
+            if let Some(recovery) = self.recovery.as_mut() {
+                recovery.save(rev, project);
+            }
+        }
+        // Sin esto una ventana quieta no vuelve a dibujarse y no copia nada.
+        ctx.request_repaint_after(std::time::Duration::from_secs(5));
+    }
+
+    // --------------------------------------------------------------- capas
+
+    fn layers_panel(&mut self, ctx: &egui::Context) {
+        if !self.show_layers {
+            return;
+        }
+        const W: f32 = 264.0;
+        let theme = self.theme().clone();
+        let active = self.doc.canvas.active();
+        let mut layers: Vec<_> = self
+            .doc
+            .canvas
+            .layers()
+            .iter()
+            .map(|l| (l.name.clone(), l.visible, l.opacity))
+            .collect();
+        let count = layers.len();
+        let before = layers.clone();
+        let mut select = None;
+        let mut action: Option<fn(&mut App)> = None;
+        let mut close = false;
+
+        egui::Window::new("layers_panel")
+            .default_pos(Pos2::new(
+                ctx.content_rect().right() - W - 18.0,
+                ctx.content_rect().bottom() - 330.0,
+            ))
+            // Sin tamaño egui supone 600 × 400 y la corre para que quepa.
+            .default_size(vec2(W, 260.0))
+            .constrain(true)
+            .title_bar(false)
+            .collapsible(false)
+            .resizable(false)
+            .frame(ui::dialog_frame(&theme))
+            .show(ctx, |ui| {
+                ui.set_width(W);
+                close = ui::dialog_header(ui, &theme, W, lang::t("Capas"));
+                egui::Frame::NONE.inner_margin(10.0).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let mut button = |ui: &mut egui::Ui, icon, hint, on, f: fn(&mut App)| {
+                            let b = ui.add_enabled(on, egui::Button::new(icon));
+                            if b.on_hover_text(hint).clicked() {
+                                action = Some(f);
+                            }
+                        };
+                        button(ui, "➕", lang::t("Agregar capa"), true, |a| {
+                            a.new_layer(false);
+                        });
+                        button(ui, "🗐", lang::t("Duplicar capa"), true, |a| {
+                            a.new_layer(true);
+                        });
+                        button(ui, "⬆", lang::t("Subir capa"), active + 1 < count, |a| {
+                            a.doc.canvas.move_layer(true);
+                        });
+                        button(ui, "⬇", lang::t("Bajar capa"), active > 0, |a| {
+                            a.doc.canvas.move_layer(false);
+                        });
+                        button(
+                            ui,
+                            "⤵",
+                            lang::t("Unir con la de abajo"),
+                            self.doc.canvas.can_merge_down(),
+                            |a| a.doc.canvas.merge_down(),
+                        );
+                        button(ui, "🗑", lang::t("Borrar capa"), count > 1, |a| {
+                            a.doc.canvas.remove_layer();
+                        });
+                    });
+                    ui.add_space(6.0);
+                    egui::ScrollArea::vertical()
+                        .max_height(150.0)
+                        .show(ui, |ui| {
+                            // La de arriba primero, como se ven apiladas.
+                            for (i, (name, visible, _)) in layers.iter_mut().enumerate().rev() {
+                                ui.horizontal(|ui| {
+                                    ui.checkbox(visible, "")
+                                        .on_hover_text(lang::t("Mostrar u ocultar"));
+                                    let label = egui::RichText::new(layer_label(name))
+                                        .color(Color32::from(theme.text));
+                                    let row = egui::Button::selectable(i == active, label)
+                                        .min_size(vec2(ui.available_width(), 24.0))
+                                        .truncate();
+                                    if ui.add(row).clicked() {
+                                        select = Some(i);
+                                    }
+                                });
+                            }
+                        });
+                    ui.add_space(6.0);
+                    let (name, _, opacity) = &mut layers[active];
+                    ui.add(
+                        egui::TextEdit::singleline(name)
+                            .char_limit(40)
+                            .hint_text(lang::t("Fondo"))
+                            .desired_width(f32::INFINITY),
+                    );
+                    ui.horizontal(|ui| {
+                        ui.label(lang::t("Opacidad"));
+                        ui.add(egui::Slider::new(opacity, 0..=100).suffix("%"));
+                    });
+                });
+            });
+
+        for (i, (new, old)) in layers.into_iter().zip(&before).enumerate() {
+            if new != *old {
+                self.settle_all(ctx);
+                self.doc.canvas.set_layer(i, new.0, new.1, new.2);
+            }
+        }
+        if let Some(i) = select.filter(|i| *i != active) {
+            self.settle_all(ctx);
+            self.doc.canvas.select_layer(i);
+        }
+        if let Some(f) = action {
+            self.settle_all(ctx);
+            f(self);
+        }
+        self.show_layers &= !close;
+    }
+
+    /// Lo que flota pertenece a la capa activa: se baja antes de tocarlas.
+    fn settle_all(&mut self, ctx: &egui::Context) {
+        self.commit_text(ctx);
+        self.doc.settle();
+    }
+
+    fn new_layer(&mut self, copy: bool) {
+        let c = &mut self.doc.canvas;
+        let n = c.layers().len() + 1;
+        if !canvas::layers_fit(c.w, c.h, n) {
+            self.status = lang::t("No hay memoria para otra capa").into();
+            return;
+        }
+        let name = format!("{} {n}", lang::t("Capa"));
+        if copy {
+            c.duplicate_layer(name);
+        } else {
+            c.add_layer(name);
         }
     }
 
@@ -3898,6 +4417,7 @@ impl App {
                 ctx.content_rect().right() - W - 18.0,
                 ctx.content_rect().top() + 132.0,
             ))
+            .default_size(vec2(W, 240.0))
             .constrain(true)
             .title_bar(false)
             .collapsible(false)
@@ -3922,6 +4442,7 @@ impl App {
                         egui::StrokeKind::Inside,
                     );
                     let rect = well.shrink(6.0);
+                    self.paint_checker(ui, rect);
                     ui.painter().image(
                         id,
                         rect,
@@ -4056,6 +4577,14 @@ impl App {
     }
 }
 
+/// El radio de agarre de las manijas de la selección, en píxeles de pantalla.
+const GRAB: f32 = 7.0;
+
+/// El lado máximo de una textura en esta placa de video.
+fn max_side(ctx: &egui::Context) -> usize {
+    ctx.input(|i| i.max_texture_side)
+}
+
 /// Las ocho manijas del cuadro de texto, en coordenadas de la caja: 0 es un
 /// borde y 1 el opuesto. Con 0.5 ese eje no se mueve, así que redimensionar es
 /// una sola cuenta para las ocho en vez de ocho casos distintos.
@@ -4106,6 +4635,15 @@ impl eframe::App for App {
         );
     }
 
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        let settled = self.allow_close || !self.has_unsaved_changes();
+        if let Some(recovery) = self.recovery.as_mut() {
+            if settled && self.found.is_none() {
+                recovery.clear(true);
+            }
+        }
+    }
+
     /// El de fábrica es `(12, 12, 12, 180)` — casi negro. Con un tema claro,
     /// cualquier zona que no cubra un panel se ve como una banda negra.
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
@@ -4123,6 +4661,17 @@ impl eframe::App for App {
             self.pending_action = Some(PendingAction::Exit);
         }
         ctx.send_viewport_cmd(egui::ViewportCommand::Title(self.title()));
+
+        if let Some(path) = self.startup.take() {
+            self.open_path(&path, &ctx);
+        }
+        let dropped = ctx.input(|i| Some(i.raw.dropped_files.first()?.path().to_path_buf()));
+        if let Some(path) = dropped {
+            if self.pending_action.is_none() && self.found.is_none() {
+                self.request_action(PendingAction::Open(path), &ctx);
+            }
+        }
+        self.autosave(&ctx);
 
         for c in self.keyboard(&ctx) {
             self.apply(c, &ctx);
@@ -4152,6 +4701,18 @@ impl eframe::App for App {
                     ui.horizontal(|ui| {
                         ui.set_min_height(22.0);
                         ui.add_space(4.0);
+                        if ui
+                            .selectable_label(
+                                self.show_layers,
+                                egui::RichText::new(lang::t("Capas"))
+                                    .color(Color32::from(theme.text)),
+                            )
+                            .clicked()
+                        {
+                            self.show_layers = !self.show_layers;
+                        }
+                        ui.separator();
+                        ui.label(&self.position);
                         ui.label(&self.status);
                         if let Some(s) = &self.doc.sel {
                             ui.separator();
@@ -4440,6 +5001,7 @@ impl eframe::App for App {
                     show_grid: self.show_grid,
                     show_status: self.show_status,
                     show_thumbnail: self.show_thumbnail,
+                    show_layers: self.show_layers,
                     zoom,
                     qat: self.qat,
                     qat_below: self.qat_below,
@@ -4540,6 +5102,7 @@ impl eframe::App for App {
                 show_grid: self.show_grid,
                 show_status: self.show_status,
                 show_thumbnail: self.show_thumbnail,
+                show_layers: self.show_layers,
                 zoom,
                 qat: self.qat,
                 qat_below: self.qat_below,
@@ -4575,8 +5138,23 @@ impl eframe::App for App {
         }
         if !self.canvas_only {
             self.thumbnail(&ctx);
+            self.layers_panel(&ctx);
         }
         self.unsaved_dialog(&ctx);
+        self.recovery_dialog(&ctx);
+        if ctx.input(|i| !i.raw.hovered_files.is_empty()) {
+            let screen = ctx.content_rect();
+            let layer = egui::LayerId::new(egui::Order::Foreground, egui::Id::new("soltar"));
+            let p = ctx.layer_painter(layer);
+            p.rect_filled(screen, 0.0, Color32::from_black_alpha(150));
+            p.text(
+                screen.center(),
+                egui::Align2::CENTER_CENTER,
+                lang::t("Soltá la imagen para abrirla"),
+                egui::FontId::proportional(24.0),
+                Color32::WHITE,
+            );
+        }
     }
 }
 
@@ -4596,9 +5174,11 @@ mod tests {
 
     #[test]
     fn ctrl_v_global_solo_pega_con_lienzo_enfocado() {
-        assert!(!is_system_paste_pressed(false, true, false));
-        assert!(is_system_paste_pressed(true, true, false));
-        assert!(!is_system_paste_pressed(true, true, true));
+        assert!(!is_system_paste_pressed(false, false, true, false));
+        assert!(is_system_paste_pressed(true, false, true, false));
+        assert!(!is_system_paste_pressed(true, false, true, true));
+        // Al volver de otra aplicación, la pulsación recordada no era nuestra.
+        assert!(!is_system_paste_pressed(true, true, true, false));
     }
 
     #[test]
@@ -4645,5 +5225,359 @@ mod tests {
             0.0
         );
         assert!(zoom_event_direction(&egui::Event::Zoom(1.1)) > 0.0);
+    }
+
+    fn app() -> (App, egui::Context) {
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        (App::new(&cc), ctx)
+    }
+
+    fn carpeta(nombre: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("lienzo-test-{}-{nombre}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn guardar_y_abrir_en_todos_los_formatos() {
+        let dir = carpeta("formatos");
+        let (mut a, ctx) = app();
+        let mut px = vec![Color32::from_rgb(200, 30, 30); 200];
+        px[..60].fill(Color32::from_rgb(10, 120, 250));
+        a.doc.load(20, 10, px.clone());
+        let todas: Vec<&str> = FORMATS.iter().flat_map(|f| f.1).copied().collect();
+        for ext in &todas {
+            a.doc.load(20, 10, px.clone());
+            let p = dir.join(format!("dibujo.{ext}"));
+            for _ in 0..2 {
+                assert!(a.save_to(&p), "{ext}: {}", a.status);
+            }
+            a.open_path(&p, &ctx);
+            assert_eq!(a.path.as_deref(), Some(p.as_path()), "{ext}: {}", a.status);
+            assert_eq!((a.doc.canvas.w, a.doc.canvas.h), (20, 10));
+            // Todos conservan los colores exactos menos JPEG, que comprime.
+            let margen = if ext.starts_with('j') { 12 } else { 0 };
+            for i in [0, 199] {
+                let (c, o) = (a.doc.canvas.pixels()[i], px[i]);
+                for (c, o) in c.to_array().into_iter().zip(o.to_array()) {
+                    assert!(c.abs_diff(o) <= margen, "{ext}: {c} en vez de {o}");
+                }
+            }
+            if margen == 0 {
+                assert_eq!(a.doc.canvas.pixels(), px, "{ext}");
+            }
+        }
+        assert_eq!(
+            std::fs::read_dir(&dir).unwrap().count(),
+            todas.len(),
+            "quedó un temporal"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// La transparencia vuelve igual en los formatos que la tienen, y se compone
+    /// sobre blanco en los demás.
+    #[test]
+    fn la_transparencia_se_guarda_y_se_abre() {
+        let dir = carpeta("alfa");
+        let (mut a, ctx) = app();
+        let mut px = vec![Color32::from_rgb(200, 30, 30); 200];
+        px[..60].fill(Color32::TRANSPARENT);
+        for ext in FORMATS.iter().flat_map(|f| f.1) {
+            a.doc.load(20, 10, px.clone());
+            let p = dir.join(format!("dibujo.{ext}"));
+            assert!(a.save_to(&p), "{ext}: {}", a.status);
+            a.open_path(&p, &ctx);
+            let hueco = a.doc.canvas.flatten()[0];
+            if ["png", "webp", "gif", "tif", "tiff", "ico", "tga"].contains(ext) {
+                assert_eq!(a.doc.canvas.flatten(), px, "{ext}");
+            } else {
+                assert!(hueco.a() == 255 && hueco.r() > 243, "{ext}: {hueco:?}");
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn las_capas_se_guardan_y_se_abren() {
+        let dir = carpeta("capas");
+        let (mut a, ctx) = app();
+        a.new_layer(false);
+        a.doc.canvas.set_layer(1, "cielo".into(), true, 70);
+        // Lo que todavía flota también va.
+        a.doc.paste(2, 2, vec![Color32::RED; 4]);
+        let capas = a.doc.settled_layers();
+        assert_eq!(capas[1].px[0], Color32::RED);
+        assert!(a.doc.sel.is_some(), "soltó la selección");
+
+        let p = dir.join("a.lienzo");
+        assert!(a.save_to(&p), "{}", a.status);
+        a.doc.load(1, 1, vec![Color32::WHITE]);
+        a.open_path(&p, &ctx);
+        assert_eq!(a.doc.canvas.layers_copy(), capas);
+        assert!(!a.has_unsaved_changes());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn soltar_un_archivo_lo_abre_y_pregunta_si_hay_cambios() {
+        #[derive(Debug)]
+        struct Soltado(std::path::PathBuf);
+        impl egui::DroppedFile for Soltado {
+            fn path(&self) -> &Path {
+                &self.0
+            }
+            fn bytes(&self) -> Result<Vec<u8>, String> {
+                unreachable!()
+            }
+        }
+        let dir = carpeta("soltar");
+        let p = dir.join("x.png");
+        let (mut a, ctx) = app();
+        a.doc.load(5, 4, vec![Color32::RED; 20]);
+        assert!(a.save_to(&p));
+        for cambios in [false, true] {
+            a.doc.load(1, 1, vec![Color32::WHITE]);
+            a.path = None;
+            a.doc.canvas.dirty_file = cambios;
+            let input = egui::RawInput {
+                max_texture_side: Some(16384),
+                dropped_files: vec![std::sync::Arc::new(Soltado(p.clone()))],
+                ..Default::default()
+            };
+            let mut f = eframe::Frame::_new_kittest();
+            let mut out = ctx.run_ui(input, |ui| eframe::App::ui(&mut a, ui, &mut f));
+            out.textures_delta.clear();
+            assert_eq!(a.pending_action.is_some(), cambios);
+            assert_eq!(a.path.is_some(), !cambios, "{}", a.status);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn no_se_pinta_en_una_capa_oculta() {
+        let (mut a, ctx) = app();
+        a.show_layers = true;
+        a.doc.canvas.set_layer(0, String::new(), false, 100);
+        frame(&mut a, &ctx, vec![]);
+        frame(&mut a, &ctx, vec![]);
+        let pos = a.canvas_rect.min + vec2(30.0, 30.0);
+        let clic = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        let rev = a.doc.canvas.rev;
+        frame(&mut a, &ctx, vec![egui::Event::PointerMoved(pos)]);
+        frame(&mut a, &ctx, vec![clic(true)]);
+        frame(&mut a, &ctx, vec![clic(false)]);
+        assert_eq!(a.doc.canvas.rev, rev);
+        assert_eq!(a.status, lang::t("La capa está oculta"));
+    }
+
+    #[test]
+    fn un_nombre_sin_extension_se_guarda_como_png() {
+        let dir = carpeta("nombre");
+        for (pedido, queda) in [
+            ("foto", "foto.png"),
+            ("foto.v2", "foto.v2.png"),
+            ("foto.JPG", "foto.JPG"),
+            ("foto.webp", "foto.webp"),
+            ("foto.lienzo", "foto.lienzo"),
+        ] {
+            assert_eq!(with_extension(dir.join(pedido)), dir.join(queda));
+        }
+        // Nadie preguntó si se podía pisar `foto.png`.
+        std::fs::write(dir.join("foto.png"), b"original").unwrap();
+        assert_eq!(with_extension(dir.join("foto")), dir.join("foto"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn un_guardado_fallido_no_toca_el_archivo() {
+        let dir = carpeta("fallo");
+        let p = dir.join("icono.ico");
+        std::fs::write(&p, b"original").unwrap();
+        let (mut a, _) = app(); // 1152 px no entran en un ICO
+        a.doc.canvas.dirty_file = true;
+        assert!(!a.save_to(&p));
+        assert!(a.doc.canvas.dirty_file, "lo dio por guardado");
+        assert_eq!(std::fs::read(&p).unwrap(), b"original");
+
+        let p = dir.join("protegido.png");
+        std::fs::write(&p, b"original").unwrap();
+        let mut permisos = std::fs::metadata(&p).unwrap().permissions();
+        let normales = permisos.clone();
+        permisos.set_readonly(true);
+        std::fs::set_permissions(&p, permisos).unwrap();
+        assert!(!a.save_to(&p));
+        assert_eq!(std::fs::read(&p).unwrap(), b"original");
+        std::fs::set_permissions(&p, normales).unwrap();
+
+        assert_eq!(
+            std::fs::read_dir(&dir).unwrap().count(),
+            2,
+            "quedó un temporal"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn abrir_respeta_la_orientacion_y_el_tamano_maximo() {
+        use image::ImageEncoder;
+        let dir = carpeta("abrir");
+        let p = dir.join("foto.jpg");
+        let mut bytes = Vec::new();
+        let mut e = image::codecs::jpeg::JpegEncoder::new(&mut bytes);
+        // Un TIFF mínimo con una sola entrada: Orientation (0x112) = 6.
+        e.set_exif_metadata(vec![
+            0x49, 0x49, 0x2a, 0, 8, 0, 0, 0, 1, 0, 0x12, 1, 3, 0, 1, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0,
+            0,
+        ])
+        .unwrap();
+        e.write_image(&[9; 40 * 20 * 3], 40, 20, image::ExtendedColorType::Rgb8)
+            .unwrap();
+        std::fs::write(&p, bytes).unwrap();
+
+        let (w, h, _) = read_image(&p, 40).unwrap();
+        assert_eq!((w, h), (20, 40));
+        assert!(read_image(&p, 39).is_err(), "no comprobó el tamaño");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn retroceso_en_un_campo_no_borra_la_seleccion() {
+        let (mut a, ctx) = app();
+        let mut valor = 100.0;
+        let mut frame = |ctx: &egui::Context, events| {
+            let input = egui::RawInput {
+                events,
+                ..Default::default()
+            };
+            let mut cmds = Vec::new();
+            let mut output = ctx.run_ui(input, |ui| {
+                cmds = a.keyboard(ui.ctx());
+                ui.push_id("campo", |ui| {
+                    let r = ui.add(egui::DragValue::new(&mut valor));
+                    r.request_focus();
+                });
+            });
+            output.textures_delta.clear();
+            cmds
+        };
+        let retroceso = egui::Event::Key {
+            key: egui::Key::Backspace,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Default::default(),
+        };
+        // Sin foco, la tecla es del lienzo; con foco, del campo.
+        assert!(frame(&ctx, vec![retroceso.clone()]).contains(&Cmd::Delete));
+        frame(&ctx, vec![]);
+        assert!(frame(&ctx, vec![retroceso]).is_empty());
+    }
+
+    /// Un frame de la aplicación completa, sin ventana ni GPU.
+    fn frame(a: &mut App, ctx: &egui::Context, events: Vec<egui::Event>) {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 860.0))),
+            max_texture_side: Some(16384),
+            events,
+            ..Default::default()
+        };
+        let mut eframe_frame = eframe::Frame::_new_kittest();
+        let mut output = ctx.run_ui(input, |ui| {
+            eframe::App::ui(a, ui, &mut eframe_frame);
+        });
+        output.textures_delta.clear();
+    }
+
+    #[test]
+    fn todos_los_temas_dibujan_y_abren_sus_dialogos() {
+        let (mut a, ctx) = app();
+        for tema in 0..a.themes.len() {
+            a.apply(Cmd::SetTheme(tema), &ctx);
+            a.doc.load(800, 500, vec![Color32::WHITE; 800 * 500]);
+            frame(&mut a, &ctx, vec![]);
+            for i in 0..a.dialogs.popups().len() {
+                a.dialogs.close_all();
+                *a.dialogs.popups()[i] = true;
+                frame(&mut a, &ctx, vec![]);
+            }
+            a.dialogs.close_all();
+            frame(&mut a, &ctx, vec![]);
+
+            // Un trazo de punta a punta, con el puntero de verdad.
+            a.status = "un error".into();
+            a.doc.set_tool(Tool::Pencil);
+            let boton = |pos, pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            };
+            let inicio = a.canvas_rect.min + vec2(450.0, 250.0);
+            let fin = inicio + vec2(40.0, 0.0);
+            frame(&mut a, &ctx, vec![egui::Event::PointerMoved(inicio)]);
+            frame(&mut a, &ctx, vec![boton(inicio, true)]);
+            frame(&mut a, &ctx, vec![egui::Event::PointerMoved(fin)]);
+            frame(&mut a, &ctx, vec![boton(fin, false)]);
+            let nombre = &a.theme().name;
+            assert_eq!(a.doc.canvas.undo_len(), 1, "{nombre}: no dibujó");
+            assert_eq!(a.status, "un error", "{nombre}: el puntero tapó el mensaje");
+            assert!(a.position.ends_with("px"));
+        }
+    }
+
+    #[test]
+    fn el_tirador_redondo_gira_la_seleccion_con_el_mouse() {
+        let (mut a, ctx) = app();
+        a.zoom = 1.0;
+        a.doc.paste(100, 60, vec![Color32::RED; 6000]);
+        a.doc.sel.as_mut().unwrap().r.x = 300;
+        a.doc.sel.as_mut().unwrap().r.y = 200;
+        frame(&mut a, &ctx, vec![]);
+        let h = a.doc.rotate_handle(GRAB).unwrap();
+        let min = a.canvas_rect.min;
+        let boton = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        // De arriba del centro (350, 230) a su derecha: un cuarto de vuelta.
+        let (inicio, fin) = (min + vec2(h.0, h.1), min + vec2(420.0, 230.0));
+        frame(&mut a, &ctx, vec![egui::Event::PointerMoved(inicio)]);
+        frame(&mut a, &ctx, vec![boton(inicio, true)]);
+        frame(&mut a, &ctx, vec![egui::Event::PointerMoved(fin)]);
+        assert_eq!(a.position, "90°");
+        frame(&mut a, &ctx, vec![boton(fin, false)]);
+        assert!(a.doc.turning().is_none());
+        let sel = a.doc.sel.as_ref().unwrap();
+        assert!((sel.angle.to_degrees() - 90.0).abs() < 0.1);
+    }
+
+    #[test]
+    fn un_sesgo_desmedido_se_rechaza() {
+        let (mut a, ctx) = app();
+        frame(&mut a, &ctx, vec![]);
+        let (w, h) = canvas::skewed_size(DEFAULT_W, DEFAULT_H, 89.0, 0.0);
+        assert!(!a.check_size(w, h, &ctx));
+        assert!(!a.status.is_empty());
+        a.paste(20_000, 1, vec![Color32::RED; 20_000], &ctx);
+        assert_eq!(a.doc.canvas.w, DEFAULT_W);
+    }
+
+    #[test]
+    fn nuevo_conserva_los_colores() {
+        let (mut a, ctx) = app();
+        a.doc.color1 = Color32::RED;
+        a.apply(Cmd::NewSized(30, 20), &ctx);
+        assert_eq!((a.doc.canvas.w, a.doc.canvas.h), (30, 20));
+        assert_eq!(a.doc.color1, Color32::RED);
+        assert!(!a.has_unsaved_changes());
     }
 }

@@ -3,7 +3,7 @@ name = "lienzo"
 version = "0.1.9"
 edition = "2021"
 license = "MIT"
-description = "A Microsoft Paint clone in Rust, with Windows XP/7/10/11, Linux and macOS skins."
+description = "A classic Paint alternative for Windows, macOS and Linux, with layers, transparency and 20 themes."
 readme = "README.md"
 keywords = ["paint", "editor", "raster", "bitmap", "gui"]
 categories = ["multimedia::images", "graphics"]
@@ -41,11 +41,11 @@ serde_json = "1"
 rfd = "0.17"
 arboard = { version = "3.6", features = ["image-data"] }
 
-# Sólo los formatos que Paint maneja. Por defecto `image` compila EXR, DDS,
+# Sólo los formatos de `FORMATS`, en `main.rs`. Por defecto `image` compila EXR, DDS,
 # HDR, AVIF y media docena más que no usamos: es la perilla de tamaño más
 # grande del proyecto después de elegir glow.
 image = { version = "0.25", default-features = false, features = [
-    "png", "jpeg", "bmp", "gif", "tiff", "ico",
+    "png", "jpeg", "bmp", "gif", "tiff", "ico", "webp", "tga", "pnm",
 ] }
 
 [target.'cfg(windows)'.build-dependencies]
