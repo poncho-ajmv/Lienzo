@@ -19,6 +19,7 @@ Unicode True
 !include "MUI2.nsh"
 !include "WordFunc.nsh"
 
+!define APP_KEY "Software\Classes\Applications\Lienzo.exe"
 !define MUI_ABORTWARNING
 !define MUI_ICON "${ICON}"
 !define MUI_UNICON "${ICON}"
@@ -96,6 +97,29 @@ Section "Lienzo" SEC_LIENZO
   CreateShortcut "$SMPROGRAMS\Lienzo\Desinstalar Lienzo.lnk" "$INSTDIR\Uninstall.exe"
   CreateShortcut "$DESKTOP\Lienzo.lnk" "$INSTDIR\Lienzo.exe"
 
+  ; Aparece en "Abrir con" sin quitarle los archivos a otro programa. Sólo los
+  ; proyectos .lienzo se abren con Lienzo de entrada.
+  WriteRegStr HKCU "${APP_KEY}" "FriendlyAppName" "Lienzo"
+  WriteRegStr HKCU "${APP_KEY}\shell\open\command" "" '"$INSTDIR\Lienzo.exe" "%1"'
+  WriteRegStr HKCU "${APP_KEY}\SupportedTypes" ".png" ""
+  WriteRegStr HKCU "${APP_KEY}\SupportedTypes" ".jpg" ""
+  WriteRegStr HKCU "${APP_KEY}\SupportedTypes" ".jpeg" ""
+  WriteRegStr HKCU "${APP_KEY}\SupportedTypes" ".jfif" ""
+  WriteRegStr HKCU "${APP_KEY}\SupportedTypes" ".webp" ""
+  WriteRegStr HKCU "${APP_KEY}\SupportedTypes" ".bmp" ""
+  WriteRegStr HKCU "${APP_KEY}\SupportedTypes" ".gif" ""
+  WriteRegStr HKCU "${APP_KEY}\SupportedTypes" ".tif" ""
+  WriteRegStr HKCU "${APP_KEY}\SupportedTypes" ".tiff" ""
+  WriteRegStr HKCU "${APP_KEY}\SupportedTypes" ".ico" ""
+  WriteRegStr HKCU "${APP_KEY}\SupportedTypes" ".tga" ""
+  WriteRegStr HKCU "${APP_KEY}\SupportedTypes" ".ppm" ""
+  WriteRegStr HKCU "${APP_KEY}\SupportedTypes" ".lienzo" ""
+  WriteRegStr HKCU "Software\Classes\.lienzo" "" "Lienzo.Proyecto"
+  WriteRegStr HKCU "Software\Classes\Lienzo.Proyecto" "" "Proyecto de Lienzo"
+  WriteRegStr HKCU "Software\Classes\Lienzo.Proyecto\DefaultIcon" "" "$INSTDIR\Lienzo.exe,0"
+  WriteRegStr HKCU "Software\Classes\Lienzo.Proyecto\shell\open\command" "" '"$INSTDIR\Lienzo.exe" "%1"'
+  System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0, p 0, p 0)'
+
   WriteRegStr HKCU "Software\poncho-ajmv\Lienzo" "InstallDir" "$INSTDIR"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Lienzo" "DisplayName" "Lienzo ${VERSION}"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Lienzo" "DisplayVersion" "${VERSION}"
@@ -121,4 +145,8 @@ Section "Uninstall"
   RMDir "$INSTDIR"
   DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Lienzo"
   DeleteRegKey HKCU "Software\poncho-ajmv\Lienzo"
+  DeleteRegKey HKCU "${APP_KEY}"
+  DeleteRegKey HKCU "Software\Classes\.lienzo"
+  DeleteRegKey HKCU "Software\Classes\Lienzo.Proyecto"
+  System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0, p 0, p 0)'
 SectionEnd

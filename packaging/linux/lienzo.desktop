@@ -1,9 +1,13 @@
 [Desktop Entry]
 Type=Application
 Name=Lienzo
-Comment=Editor de imágenes libre, rápido y multiplataforma
-Exec=lienzo
+GenericName=Image Editor
+GenericName[es]=Editor de imágenes
+Comment=Classic Paint alternative: draw and edit images
+Comment[es]=Alternativa clásica a Paint: dibujar y editar imágenes
+Keywords=paint;draw;drawing;image;editor;picture;dibujar;pintar;
+Exec=lienzo %f
 Icon=lienzo
 Terminal=false
 Categories=Graphics;2DGraphics;RasterGraphics;
-MimeType=image/png;image/jpeg;image/bmp;image/gif;image/tiff;image/x-icon;
+MimeType=image/png;image/jpeg;image/bmp;image/gif;image/tiff;image/x-icon;image/webp;image/x-tga;image/x-portable-pixmap;
