@@ -1113,6 +1113,7 @@ impl App {
                 self.doc.settle();
                 let (w, h) = (self.doc.canvas.w, self.doc.canvas.h);
                 self.doc.clipboard = Some((w, h, self.doc.canvas.flatten()));
+                self.doc.clipboard_at = (0, 0);
                 self.copy_to_system();
             }
             Cmd::Reveal => self.reveal(),
@@ -1359,10 +1360,56 @@ impl App {
     fn paste(&mut self, w: usize, h: usize, px: Vec<Color32>, ctx: &egui::Context) {
         let (cw, ch) = (self.doc.canvas.w, self.doc.canvas.h);
         if self.check_size(cw.max(w), ch.max(h), ctx) {
+            // El portapapeles es del sistema: es nuestro si trae lo que copiamos.
+            let own = matches!(&self.doc.clipboard, Some((ow, oh, o)) if (*ow, *oh) == (w, h) && *o == px);
             self.doc.paste(w, h, px);
+            let max = (
+                (self.doc.canvas.w - w) as i32,
+                (self.doc.canvas.h - h) as i32,
+            );
+            let beside = own.then(|| self.beside_original(w, h, max)).flatten();
+            let (x, y) = beside.unwrap_or_else(|| self.visible_corner());
+            if let Some(sel) = &mut self.doc.sel {
+                (sel.r.x, sel.r.y) = (x.min(max.0), y.min(max.1));
+            }
+            if own {
+                // Pegar otra vez sigue la escalera en vez de tapar lo pegado.
+                self.doc.clipboard_at = (x, y);
+            }
             self.sel_dirty = true;
             self.status = lang::t("Pegado").into();
         }
+    }
+
+    /// Un poco corrido de donde se copió, para que se note y se pueda mover.
+    /// `None` si ese lugar ya no está a la vista.
+    fn beside_original(&self, w: usize, h: usize, max: (i32, i32)) -> Option<(i32, i32)> {
+        let zoom = self.zoom();
+        let step = (16.0 / zoom).ceil() as i32;
+        let next = |v: i32, max: i32| {
+            let to = if v + step <= max { v + step } else { v - step };
+            to.clamp(0, max)
+        };
+        let at = self.doc.clipboard_at;
+        let (x, y) = (next(at.0, max.0), next(at.1, max.1));
+        let center = vec2(x as f32 + w as f32 / 2.0, y as f32 + h as f32 / 2.0);
+        self.canvas_view_rect
+            .contains(self.canvas_rect.min + center * zoom)
+            .then_some((x, y))
+    }
+
+    /// El píxel del lienzo que está en la esquina de arriba a la izquierda de
+    /// lo que se ve. Si hay algo tapado, deja lugar para los tiradores.
+    fn visible_corner(&self) -> (i32, i32) {
+        let hidden = self.canvas_view_rect.min - self.canvas_rect.min;
+        let at = |d: f32| {
+            if d > 0.0 {
+                ((d + GRAB * 5.0) / self.zoom()) as i32
+            } else {
+                0
+            }
+        };
+        (at(hidden.x), at(hidden.y))
     }
 
     fn save_as(&mut self, ctx: &egui::Context) -> bool {
@@ -5558,6 +5605,63 @@ mod tests {
         assert!(a.doc.turning().is_none());
         let sel = a.doc.sel.as_ref().unwrap();
         assert!((sel.angle.to_degrees() - 90.0).abs() < 0.1);
+    }
+
+    #[test]
+    fn pegar_cae_en_la_parte_visible() {
+        let (mut a, ctx) = app();
+        a.doc.load(1000, 800, vec![Color32::WHITE; 800_000]);
+        a.zoom = 2.0;
+        frame(&mut a, &ctx, vec![]);
+        let mut pegar = |oculto, w: usize, h: usize| {
+            a.canvas_rect.min = a.canvas_view_rect.min - oculto;
+            a.paste(w, h, vec![Color32::RED; w * h], &ctx);
+            let r = &a.doc.sel.as_ref().unwrap().r;
+            (r.x, r.y)
+        };
+        // Sin desplazar, la esquina de siempre.
+        assert_eq!(pegar(vec2(-6.0, -6.0), 40, 30), (0, 0));
+        // 400 y 200 px de pantalla tapados, más el lugar de los tiradores.
+        assert_eq!(pegar(vec2(400.0, 200.0), 40, 30), (217, 117));
+        // Cerca del borde se corre para entrar entero.
+        assert_eq!(pegar(vec2(1900.0, 1500.0), 100, 90), (900, 710));
+        // Más grande que el lienzo: lo agranda y empieza en cero.
+        assert_eq!(pegar(vec2(400.0, 200.0), 1200, 900), (0, 0));
+    }
+
+    #[test]
+    fn lo_copiado_en_lienzo_se_pega_igual_y_al_lado() {
+        let (mut a, ctx) = app();
+        a.doc.load(1000, 800, vec![Color32::WHITE; 800_000]);
+        a.zoom = 2.0;
+        frame(&mut a, &ctx, vec![]);
+        a.canvas_rect.min = a.canvas_view_rect.min;
+        let mut copiar_en = |x, y| {
+            a.doc.paste(40, 30, vec![Color32::RED; 1200]);
+            let r = &mut a.doc.sel.as_mut().unwrap().r;
+            (r.x, r.y) = (x, y);
+            a.doc.copy_selection();
+            let (w, h, px) = a.doc.clipboard.clone().unwrap();
+            [(); 2].map(|_| {
+                a.paste(w, h, px.clone(), &ctx);
+                let sel = a.doc.sel.as_ref().unwrap();
+                assert_eq!((sel.r.w, sel.r.h), (40, 30));
+                assert_eq!(sel.pixels().unwrap(), px);
+                (sel.r.x, sel.r.y)
+            })
+        };
+        // 16 px de pantalla son 8 del dibujo a 200 %; la segunda vez, otro paso.
+        assert_eq!(copiar_en(100, 60), [(108, 68), (116, 76)]);
+        // Contra el borde de arriba sigue entrando.
+        assert_eq!(copiar_en(0, 0)[0], (8, 8));
+        // Si el original quedó lejos de lo que se ve, va a la parte visible.
+        assert_eq!(copiar_en(960, 770)[0], (0, 0));
+        // Contra la otra esquina se corre para adentro.
+        a.canvas_rect.min -= vec2(1500.0, 1300.0);
+        let mut max = (960, 770);
+        a.doc.clipboard_at = max;
+        max = a.beside_original(40, 30, max).unwrap();
+        assert_eq!(max, (952, 762));
     }
 
     #[test]

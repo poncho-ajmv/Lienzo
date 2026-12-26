@@ -400,6 +400,8 @@ pub struct Doc {
     pub color2: Color32,
     pub sel: Option<Selection>,
     pub clipboard: Option<(usize, usize, Vec<Color32>)>,
+    /// De dónde salió `clipboard`, para pegarlo al lado.
+    pub clipboard_at: (i32, i32),
     /// true mientras se dibuja con el botón derecho: invierte los colores.
     swap: bool,
     drag: Drag,
@@ -422,6 +424,7 @@ impl Doc {
             color2: Color32::WHITE,
             sel: None,
             clipboard: None,
+            clipboard_at: (0, 0),
             swap: false,
             drag: Drag::None,
             rng: Rng::new(),
@@ -568,6 +571,7 @@ impl Doc {
             .render(area)
             .unwrap_or_else(|| selected_pixels(&self.canvas, sel));
         self.clipboard = Some((area.w, area.h, px));
+        self.clipboard_at = (area.x, area.y);
     }
 
     pub fn cut_selection(&mut self) {
