@@ -21,7 +21,7 @@
 
 <p align="center"><strong>Libre y de código abierto · Licencia MIT · Versiones nativas de escritorio</strong></p>
 
-> **Versión 0.2.1:** hay descargas para Windows, macOS y Linux. Se probó en
+> **Versión 0.2.2:** hay descargas para Windows, macOS y Linux. Se probó en
 > Windows y macOS; los paquetes de Linux compilan, pero falta validarlos en una
 > distribución de escritorio real. Los instaladores no tienen firma comercial
 > y podrían mostrar un aviso de seguridad al abrirlos por primera vez. Consultá

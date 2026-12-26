@@ -21,7 +21,7 @@
 
 <p align="center"><strong>Free and open source · MIT license · Native desktop builds</strong></p>
 
-> **Release 0.2.1:** downloads are available for Windows, macOS, and Linux.
+> **Release 0.2.2:** downloads are available for Windows, macOS, and Linux.
 > Windows and macOS have been tested; Linux packages build, but still need
 > validation on a real desktop distribution. Installers are unsigned and may
 > show a first-run security prompt. See [platform requirements](#requirements)
