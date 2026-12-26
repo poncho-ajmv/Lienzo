@@ -1,6 +1,6 @@
 [package]
 name = "lienzo"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2021"
 license = "MIT"
 description = "A classic Paint alternative for Windows, macOS and Linux, with layers, transparency and 20 themes."
